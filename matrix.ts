@@ -46,3 +46,12 @@ export function transposeMatrix(matrix: Matrix): Matrix {
 
     return transposed;
 }
+
+export function generateRandomMatrix(rows: number, cols: number, scale: number = 1): Matrix {
+    if (rows <= 0 || cols <= 0) {
+        throw new Error("Matrix dimensions must be positive numbers.");
+    }
+    return Array.from({ length: rows }, () =>
+        Array.from({ length: cols }, () => (Math.random() * 2 - 1) * scale)
+    );
+}

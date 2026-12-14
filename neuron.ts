@@ -13,7 +13,20 @@ export class Neuron {
         this.weights = [
             Array.from({ length: size }, () => (Math.random() * 2 - 1) * scale),
         ];
+
         this.bias = 0;
+    }
+
+    set_bias(bias: number): void {
+        this.bias = bias;
+    }
+
+    // If you want to set the weights manually, you can use this method
+    set_weights(weights: Matrix): void {
+        if (weights.length !== 1 || weights[0].length !== this.weights[0].length) {
+            throw new Error("Weights matrix must be of shape [1, inputSize].");
+        }
+        this.weights = weights;
     }
 
     activate(inputs: Matrix): Matrix {
