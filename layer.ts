@@ -1,18 +1,22 @@
-import { Neuron } from './neuron';
+import { Neuron, type ActivationFn } from './neuron';
 import { type Matrix } from './matrix';
 
 export class Layer {
     neurons: Neuron[];
 
-    constructor(num_of_neurons: number, inputSize: number) {
+    constructor(num_of_neurons: number, inputSize: number, activationFn?: ActivationFn) {
         if (num_of_neurons <= 0 || inputSize <= 0) {
             throw new Error("Number of neurons and input size must be greater than 0.");
         }
-        this.neurons = Array.from({ length: num_of_neurons }, () => new Neuron(inputSize));
+        this.neurons = Array.from({ length: num_of_neurons }, () => new Neuron(inputSize, activationFn));
     }
 
     get_layer_length(): number {
         return this.neurons.length;
+    }
+
+    get_weights(): Matrix {
+        return this.neurons.flatMap(neuron => neuron.weights);
     }
 
     // Handling Weights;
@@ -44,7 +48,7 @@ export class Layer {
         return this.neurons.map(() => (Math.random() * 2 - 1) * scale);
     }
 
-    activate(inputs: Matrix): Matrix[] {
-        return this.neurons.map(neuron => neuron.activate(inputs));
+    activate(inputs: Matrix): Matrix {
+        return this.neurons.flatMap((neuron) => neuron.activate(inputs));
     }
 }
