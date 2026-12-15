@@ -2,7 +2,7 @@ import { type Matrix } from './matrix';
 import { Layer } from './layer';
 import { reluDerivative, sigmoidDerivative, ReLU, sigmoid } from "./activation"
 
-export const VOCAB = "abcdefghijklmnopqrstuvwxyz ";
+export const VOCAB = "abcdefghijklmnopqrstuvwxyz .";
 export const WINDOW_SIZE = 5;
 
 export interface TrainingSample {
@@ -33,9 +33,12 @@ function forward_pass(layers: Layer[], input: Matrix) {
   return current;
 }
 
-function char_to_norm(char: string) {
-  const idx = Math.max(0, VOCAB.indexOf(char));
-  return VOCAB.length > 1 ? idx / (VOCAB.length - 1) : 0;
+function window_to_one_hot(windowStr: string): Matrix {
+  const input: Matrix = [];
+  for (const ch of windowStr) {
+    input.push(...char_to_one_hot(ch, VOCAB.length));
+  }
+  return input;
 }
 
 function char_to_one_hot(char: string, vocabLength: number): Matrix {
@@ -242,19 +245,19 @@ export function split(samples: TrainingSample[], ratio: number = 0.8) {
 
 export function generate_self_text(layers: Layer[], seed: string, steps: number = 60): string {
   let generated = seed.length < WINDOW_SIZE
-    ? seed.repeat(Math.ceil(WINDOW_SIZE / Math.max(1, seed.length))).slice(0, WINDOW_SIZE)
+    ? seed.padStart(WINDOW_SIZE, " ")
     : seed;
 
   for (let step = 0; step < steps; step++) {
     const windowStr = generated.slice(-WINDOW_SIZE);
-    const input: Matrix = [...windowStr].map((ch) => [char_to_norm(ch)]);
+    const input: Matrix = window_to_one_hot(windowStr);
 
     let current: Matrix = input;
     for (const layer of layers) {
       current = layer.activate(current);
     }
 
-    const bestIdx = pick_from_top_k(current, 3);
+    const bestIdx = argmax_index(current);
     const nextChar = VOCAB[bestIdx] ?? " ";
     generated += nextChar;
   }
@@ -274,7 +277,7 @@ export function build_text_samples(texts: string[], windowSize: number = WINDOW_
       if (!VOCAB.includes(nextChar)) continue;
       if ([...windowStr].some((ch) => !VOCAB.includes(ch))) continue;
 
-      const input: Matrix = [...windowStr].map((ch) => [char_to_norm(ch)]);
+      const input: Matrix = window_to_one_hot(windowStr);
       const target: Matrix = char_to_one_hot(nextChar, VOCAB.length);
 
       samples.push({ input, target });
