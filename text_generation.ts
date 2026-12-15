@@ -26,4 +26,4 @@ const model = train(Layers, trainSet, {
 const generated_txt = generate_self_text(Layers, "the ", 80, 0.7);
 console.log("generated text:", generated_txt);
 console.log("params:", model.params());
-console.log("Trained Model Weights", JSON.stringify(model.get_exported_weights()));
+console.log("Trained Model Weights", JSON.stringify(model.get_exported_weights())); // man its a lot of weights
