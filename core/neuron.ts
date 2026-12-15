@@ -1,5 +1,5 @@
 import { ReLU } from './activation';
-import { multiplyMatrix, type Matrix } from './matrix'
+import { multiplyMatrix, type Matrix } from './matrix';
 
 export type ActivationFn = (matrix: Matrix) => Matrix;
 
@@ -7,6 +7,8 @@ export class Neuron {
     weights: Matrix;
     bias: number;
     activationFn: ActivationFn;
+    last_z: Matrix = [[0]];
+    last_output: Matrix = [[0]];
 
     constructor(size: number, activationFn: ActivationFn = ReLU) {
         if (size <= 0) {
@@ -36,6 +38,10 @@ export class Neuron {
     activate(inputs: Matrix): Matrix {
         const weightedSum = multiplyMatrix(this.weights, inputs);
         const withBias = weightedSum.map((row) => row.map((value) => value + this.bias));
-        return this.activationFn(withBias);
+        const output = this.activationFn(withBias);
+
+        this.last_z = withBias;
+        this.last_output = output;
+        return output;
     }
 }

@@ -1,5 +1,9 @@
 import { type Matrix } from './matrix';
 import { Layer } from './layer';
+import { reluDerivative, sigmoidDerivative, ReLU, sigmoid } from "./activation"
+
+const VOCAB = "abcdefghijklmnopqrstuvwxyz ";
+export const WINDOW_SIZE = 3;
 
 export interface TrainingSample {
   input: Matrix;
@@ -29,21 +33,35 @@ function forward_pass(layers: Layer[], input: Matrix) {
   return current;
 }
 
+function char_to_norm(char: string) {
+  const idx = Math.max(0, VOCAB.indexOf(char));
+  return VOCAB.length > 1 ? idx / (VOCAB.length - 1) : 0;
+}
+
+function norm_to_char(val: number) {
+  if (!Number.isFinite(val)) return " ";
+  const clamped = Math.min(Math.max(val, 0), 1);
+  const rawIdx = Math.round(clamped * (VOCAB.length - 1));
+  const safeIdx = Math.min(Math.max(rawIdx, 0), VOCAB.length - 1);
+
+  return VOCAB[safeIdx] ?? " ";
+}
+
 export function train(layers: Layer[], trainingData: TrainingSample[], options: TrainOptions) {
   const { epochs, learningRate, logEvery = 1 } = options;
 
-  if (learningRate === Infinity || learningRate > 0.1) {
-    throw "Learning Rate cant be these value; recommend to keep between 0.01 to 0.1";
+  if (learningRate === Infinity || learningRate > 1) {
+    throw "Learning Rate cant be these value; recommend to keep between 0.01 to 1";
   }
 
   const output_layer = layers[layers.length - 1];
-
   let last_output: Matrix = [[0]];
 
   for (let epoch = 0; epoch < epochs; epoch++) {
     let totalLoss = 0;
+    const epochSamples = shuffleArray(trainingData);
 
-    for (const sample of trainingData) {
+    for (const sample of epochSamples) {
       const { input, target } = sample;
 
       // Forward pass
@@ -72,30 +90,45 @@ export function train(layers: Layer[], trainingData: TrainingSample[], options: 
         const layer = layers[layerIndex];
         const prevActivation = activations[layerIndex];
 
-        // Propagate error to previous layer BEFORE mutating current weights
+        const deltas: number[] = layer.neurons.map((neuron, neuronIdx) => {
+          const errVal = error[neuronIdx]?.[0] ?? 0;
+          const zVal = neuron.last_z[0]?.[0] ?? 0;
+          const aVal = neuron.last_output[0]?.[0] ?? 0;
+
+          let deriv = 1;
+          
+          if (neuron.activationFn === ReLU) {
+            deriv = reluDerivative([[zVal]])[0][0];
+          } else if (neuron.activationFn === sigmoid) {
+            deriv = sigmoidDerivative([[aVal]])[0][0];
+          }
+
+          return errVal * deriv;
+        });
+
+        // Propagate deltas to previous layer BEFORE mutating weights
         let nextError: Matrix | null = null;
         if (layerIndex > 0) {
           nextError = prevActivation.map((_, prevNeuronIdx) => {
             const sumForPrev = layer.neurons.reduce((acc, neuron, neuronIdx) => {
               const w = neuron.weights[0][prevNeuronIdx] ?? 0;
-              const neuronErr = error[neuronIdx]?.[0] ?? 0;
-              return acc + w * neuronErr;
+              return acc + w * deltas[neuronIdx];
             }, 0);
             return [sumForPrev];
           });
         }
 
-        // Update weights and biases
+        // Update weights and biases using deltas
         for (let neuronIndex = 0; neuronIndex < layer.neurons.length; neuronIndex++) {
           const neuron = layer.neurons[neuronIndex];
-          const neuronError = error[neuronIndex]?.[0] ?? 0;
+          const delta = deltas[neuronIndex];
 
           for (let weightIndex = 0; weightIndex < neuron.weights[0].length; weightIndex++) {
             const inputVal = prevActivation[weightIndex]?.[0] ?? 0;
-            neuron.weights[0][weightIndex] -= learningRate * neuronError * inputVal;
+            neuron.weights[0][weightIndex] -= learningRate * delta * inputVal;
           }
 
-          neuron.bias -= learningRate * neuronError;
+          neuron.bias -= learningRate * delta;
         }
 
         if (nextError) {
@@ -167,4 +200,44 @@ export function split(samples: TrainingSample[], ratio: number = 0.8) {
     trainSet: shuffled.slice(0, splitIndex),
     testSet: shuffled.slice(splitIndex),
   };
+}
+
+export function generate_self_text(layers: Layer[], seed: string, steps: number = 25) {
+  let generated = seed.toLowerCase();
+
+  for (let i = 0; i < steps; i++) {
+    const context = generated
+      .slice(-WINDOW_SIZE)
+      .padStart(WINDOW_SIZE, " ");
+
+    const input: Matrix = context.split("").map((ch) => [char_to_norm(ch)]);
+    const output = forward_pass(layers, input);
+    const nextChar = norm_to_char(output[0][0]);
+
+    generated += nextChar;
+  }
+
+  return generated;
+}
+
+export function build_text_samples(texts: string[]): TrainingSample[] {
+  const samples: TrainingSample[] = [];
+
+  for (const raw of texts) {
+    const text = raw.toLowerCase();
+
+    for (let i = 0; i + WINDOW_SIZE < text.length; i++) {
+      const windowSlice = text.slice(i, i + WINDOW_SIZE);
+      const nextChar = text[i + WINDOW_SIZE];
+
+      const input: Matrix = windowSlice
+        .split("")
+        .map((ch) => [char_to_norm(ch)]);
+      const target: Matrix = [[char_to_norm(nextChar)]];
+
+      samples.push({ input, target });
+    }
+  }
+
+  return samples;
 }
