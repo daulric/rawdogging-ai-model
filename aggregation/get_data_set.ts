@@ -12,6 +12,6 @@ export function get_text_to_arr(content: string) {
 }
 
 export function save_to_file(name: string, ext: string, content: any) {
-    writeFile(`out/${name}.${ext}`, 'Hello, world!', 'utf8');
+    writeFile(`out/${name}.${ext}`, content, 'utf8');
     console.log('File saved successfully!');
 }
