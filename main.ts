@@ -45,6 +45,8 @@ const trained_model = train(layers, trainSet, {
 
 console.log("Output:", trained_model?.value);
 console.log("Shape:", trained_model.shape.rows, trained_model.shape.cols);
+console.log("Params:", trained_model.params())
+console.log("Trained Model Weights", JSON.stringify(trained_model.get_exported_weights()));
 
 const test_final = test(layers, testSet);
 console.log("Test Result:", test_final);

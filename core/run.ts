@@ -5,6 +5,21 @@ import { ReLU, sigmoid, softmax } from "./activation"
 export const VOCAB = "abcdefghijklmnopqrstuvwxyz .";
 export const WINDOW_SIZE = 12;
 
+export interface SerializedLayer {
+  layerIndex: number;
+  neurons: {
+    weights: number[];
+    bias: number;
+  }[];
+}
+
+export interface Parameters {
+  totalParams: number;
+  totalWeights: number;
+  totalBiases: number;
+  perLayer: { layer: number; inputs: number; neurons: number; params: number }[];
+}
+
 export interface TrainingSample {
   input: Matrix;
   target: Matrix;
@@ -33,6 +48,16 @@ function forward_pass(layers: Layer[], input: Matrix) {
   return current;
 }
 
+export function export_model_weights(layers: Layer[]): SerializedLayer[] {
+  return layers.map((layer, layerIndex) => ({
+    layerIndex,
+    neurons: layer.neurons.map((neuron) => ({
+      weights: [...neuron.weights[0]],
+      bias: neuron.bias,
+    })),
+  }));
+}
+
 function window_to_one_hot(windowStr: string): Matrix {
   const input: Matrix = [];
   for (const ch of windowStr) {
@@ -46,13 +71,33 @@ function char_to_one_hot(char: string, vocabLength: number): Matrix {
   return Array.from({ length: vocabLength }, (_, i) => [i === idx ? 1 : 0]);
 }
 
-function norm_to_char(val: number) {
-  if (!Number.isFinite(val)) return " ";
-  const clamped = Math.min(Math.max(val, 0), 1);
-  const rawIdx = Math.round(clamped * (VOCAB.length - 1));
-  const safeIdx = Math.min(Math.max(rawIdx, 0), VOCAB.length - 1);
+function count_parameters(layers: Layer[]): Parameters {
+  let totalWeights = 0;
+  let totalBiases = 0;
 
-  return VOCAB[safeIdx] ?? " ";
+  const perLayer = layers.map((layer, index) => {
+    const neurons = layer.neurons.length;
+    const inputs = layer.neurons[0]?.weights[0]?.length ?? 0;
+    const weights = neurons * inputs;
+    const biases = neurons;
+
+    totalWeights += weights;
+    totalBiases += biases;
+
+    return {
+      layer: index + 1,
+      inputs,
+      neurons,
+      params: weights + biases,
+    };
+  });
+
+  return {
+    totalParams: totalWeights + totalBiases,
+    totalWeights,
+    totalBiases,
+    perLayer,
+  };
 }
 
 function argmax_index(output: Matrix): number {
@@ -206,7 +251,9 @@ export function train(layers: Layer[], trainingData: TrainingSample[], options: 
     shape: {
       rows: last_output.length,
       cols: last_output[0].length ?? 0
-    }
+    },
+    params: () => count_parameters(layers),
+    get_exported_weights: () => export_model_weights(layers),
   };
 }
 
