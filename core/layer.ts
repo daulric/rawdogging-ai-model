@@ -1,13 +1,16 @@
 import { Neuron, type ActivationFn } from './neuron';
 import { type Matrix } from './matrix';
+import { softmax } from './activation';
 
 export class Layer {
     neurons: Neuron[];
+    activationFn?: ActivationFn;
 
     constructor(num_of_neurons: number, inputSize: number, activationFn?: ActivationFn) {
         if (num_of_neurons <= 0 || inputSize <= 0) {
             throw new Error("Number of neurons and input size must be greater than 0.");
         }
+        this.activationFn = activationFn;
         this.neurons = Array.from({ length: num_of_neurons }, () => new Neuron(inputSize, activationFn));
     }
 
@@ -49,6 +52,22 @@ export class Layer {
     }
 
     activate(inputs: Matrix): Matrix {
+        if (this.activationFn === softmax) {
+            const logits: Matrix = this.neurons.map((neuron) => {
+                const w = neuron.weights[0];
+                let z = neuron.bias;
+                for (let i = 0; i < w.length; i++) {
+                    z += w[i] * (inputs[i]?.[0] ?? 0);
+                }
+                neuron.last_z = [[z]];
+                return [z];
+            });
+            const probs = softmax(logits);
+            for (let i = 0; i < this.neurons.length; i++) {
+                this.neurons[i].last_output = [probs[i]];
+            }
+            return probs;
+        }
         return this.neurons.flatMap((neuron) => neuron.activate(inputs));
     }
 }

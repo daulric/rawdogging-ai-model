@@ -1,9 +1,9 @@
 import { type Matrix } from './matrix';
 import { Layer } from './layer';
-import { reluDerivative, sigmoidDerivative, ReLU, sigmoid } from "./activation"
+import { ReLU, sigmoid, softmax } from "./activation"
 
 export const VOCAB = "abcdefghijklmnopqrstuvwxyz .";
-export const WINDOW_SIZE = 5;
+export const WINDOW_SIZE = 12;
 
 export interface TrainingSample {
   input: Matrix;
@@ -70,16 +70,24 @@ function argmax_index(output: Matrix): number {
   return bestIdx;
 }
 
-function pick_from_top_k(output: Matrix, k: number = 4, jitter: number = 0.2): number {
-  const scored = output.map((row, idx) => ({
-    idx,
-    val: (row?.[0] ?? -Infinity) + (Math.random() - 0.5) * jitter,
-  }));
+function sample_with_temperature(output: Matrix, temperature: number = 0.7): number {
+  if (temperature <= 0) {
+    return argmax_index(output);
+  }
 
-  scored.sort((a, b) => b.val - a.val);
-  const top = scored.slice(0, Math.min(k, scored.length));
-  const chosen = top[Math.floor(Math.random() * top.length)];
-  return chosen ? chosen.idx : 0;
+  const logits = output.map((row) => Math.log(Math.max(row?.[0] ?? 1e-12, 1e-12)) / temperature);
+  const maxLogit = Math.max(...logits);
+  const weights = logits.map((l) => Math.exp(l - maxLogit));
+  const sum = weights.reduce((a, b) => a + b, 0);
+
+  let r = Math.random() * sum;
+  for (let i = 0; i < weights.length; i++) {
+    r -= weights[i];
+    if (r <= 0) {
+      return i;
+    }
+  }
+  return weights.length - 1;
 }
 
 export function train(layers: Layer[], trainingData: TrainingSample[], options: TrainOptions) {
@@ -116,12 +124,18 @@ export function train(layers: Layer[], trainingData: TrainingSample[], options: 
         );
       }
 
-      const loss =
-        output.reduce(
-          (sum, row, i) =>
-            sum + row.reduce((rowSum, val, j) => rowSum + Math.pow(val - target[i][j], 2), 0),
-          0
-        ) / output.length;
+      const useSoftmaxCE = output_layer.activationFn === softmax;
+      const loss = useSoftmaxCE
+        ? -output.reduce(
+            (sum, row, i) =>
+              sum + row.reduce((rowSum, val, j) => rowSum + target[i][j] * Math.log(Math.max(val, 1e-12)), 0),
+            0
+          )
+        : output.reduce(
+            (sum, row, i) =>
+              sum + row.reduce((rowSum, val, j) => rowSum + Math.pow(val - target[i][j], 2), 0),
+            0
+          ) / output.length;
       totalLoss += loss;
 
       // Backward pass
@@ -137,11 +151,14 @@ export function train(layers: Layer[], trainingData: TrainingSample[], options: 
           const aVal = neuron.last_output[0]?.[0] ?? 0;
 
           let deriv = 1;
-          
-          if (neuron.activationFn === ReLU) {
-            deriv = reluDerivative([[zVal]])[0][0];
+
+          // For softmax + cross-entropy at the output layer, error is already dL/dz = (p - y)
+          if (neuron.activationFn === softmax && layerIndex === layers.length - 1) {
+            deriv = 1;
+          } else if (neuron.activationFn === ReLU) {
+            deriv = zVal > 0 ? 1 : 0;
           } else if (neuron.activationFn === sigmoid) {
-            deriv = sigmoidDerivative([[aVal]])[0][0];
+            deriv = aVal * (1 - aVal);
           }
 
           return errVal * deriv;
@@ -243,10 +260,11 @@ export function split(samples: TrainingSample[], ratio: number = 0.8) {
   };
 }
 
-export function generate_self_text(layers: Layer[], seed: string, steps: number = 60): string {
-  let generated = seed.length < WINDOW_SIZE
-    ? seed.padStart(WINDOW_SIZE, " ")
-    : seed;
+export function generate_self_text(layers: Layer[], seed: string, steps: number = 60, temperature: number = 0.7): string {
+  const cleanSeed = seed.toLowerCase();
+  let generated = cleanSeed.length < WINDOW_SIZE
+    ? cleanSeed.padStart(WINDOW_SIZE, " ")
+    : cleanSeed;
 
   for (let step = 0; step < steps; step++) {
     const windowStr = generated.slice(-WINDOW_SIZE);
@@ -257,18 +275,20 @@ export function generate_self_text(layers: Layer[], seed: string, steps: number 
       current = layer.activate(current);
     }
 
-    const bestIdx = argmax_index(current);
-    const nextChar = VOCAB[bestIdx] ?? " ";
+    const nextIdx = sample_with_temperature(current, temperature);
+    const nextChar = VOCAB[nextIdx] ?? " ";
     generated += nextChar;
   }
 
-  return generated;
+  return generated.trimStart();
 }
 
 export function build_text_samples(texts: string[], windowSize: number = WINDOW_SIZE): TrainingSample[] {
   const samples: TrainingSample[] = [];
+  const pad = " ".repeat(windowSize);
 
-  for (const text of texts) {
+  for (const rawText of texts) {
+    const text = pad + rawText.toLowerCase().trim();
     for (let i = 0; i <= text.length - windowSize - 1; i++) {
       const windowStr = text.slice(i, i + windowSize);
       const nextChar = text[i + windowSize];

@@ -26,3 +26,13 @@ export function sigmoid(matrix: Matrix): Matrix {
 export function sigmoidDerivative(activatedOutput: Matrix): Matrix {
     return activatedOutput.map(row => row.map(a => a * (1 - a)));
 }
+
+// formula: f(x) = e^x / e^x while e = 2.718
+// used when the ai have to pick the best answer from a set of choices 
+export function softmax(matrix: Matrix): Matrix {
+    const flat = matrix.map(row => row[0] ?? 0);
+    const maxVal = Math.max(...flat);
+    const exps = flat.map(v => Math.exp(v - maxVal));
+    const sum = exps.reduce((a, b) => a + b, 0) || 1;
+    return exps.map(e => [e / sum]);
+}

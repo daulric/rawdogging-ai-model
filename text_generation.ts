@@ -1,35 +1,26 @@
-import { train, sigmoid, ReLU, Layer, generate_self_text, build_text_samples, WINDOW_SIZE, VOCAB } from './core';
+import { train, softmax, ReLU, Layer, generate_self_text, build_text_samples, WINDOW_SIZE, VOCAB } from './core';
+import { get_data_set_txt, get_text_to_arr } from "./get_data_set"
 
 // text generation
-const text_samples = build_text_samples([
-    "the cat sat on the mat. ",
-    "the bat ran far away. ",
-    "a cat ran on the mat. ",
-    "a bat sat near the cat. ",
-]);
+const content = get_data_set_txt("./data/Random English Sentences.txt");
+const seperated_txt = get_text_to_arr(content);
+
+const text_samples = build_text_samples(seperated_txt);
 
 const inputSize = WINDOW_SIZE * VOCAB.length;
 
-const layer_1 = new Layer(32, inputSize, ReLU);
-layer_1.set_weights(layer_1.generate_random_weights(0.2)); // Set random weights for each neuron
-layer_1.set_biases(layer_1.generate_random_biases(0.1)); // Set random biases for each neuron
+const layer_1 = new Layer(128, inputSize, ReLU);
+const layer_2 = new Layer(64, 128, ReLU);
 
-const layer_2 = new Layer(32, 32, ReLU);
-layer_2.set_weights(layer_2.generate_random_weights(0.2))
-layer_2.set_biases(layer_2.generate_random_biases(0.1));
-
-// Final Layer (one output neuron per character in VOCAB)
-const final_layer = new Layer(VOCAB.length, 32, sigmoid);
-final_layer.set_weights(final_layer.generate_random_weights(0.2));
-final_layer.set_biases(final_layer.generate_random_biases(0.1));
+// Final Layer (one output neuron per character in VOCAB, softmax for next-char probabilities)
+const final_layer = new Layer(VOCAB.length, 64, softmax);
 
 const Layers = [layer_1, layer_2, final_layer];
 
 train(Layers, text_samples, {
-    epochs: 300,
-    learningRate: 0.1,
-    logEvery: 50
+    epochs: 100,
+    learningRate: 0.01,
 });
 
-const generated_txt = generate_self_text(Layers, "the cat", 20);
+const generated_txt = generate_self_text(Layers, "the ", 80, 0.7);
 console.log("generated text:", generated_txt);
