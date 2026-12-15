@@ -2,8 +2,8 @@ import { type Matrix } from './matrix';
 import { Layer } from './layer';
 import { reluDerivative, sigmoidDerivative, ReLU, sigmoid } from "./activation"
 
-const VOCAB = "abcdefghijklmnopqrstuvwxyz ";
-export const WINDOW_SIZE = 3;
+export const VOCAB = "abcdefghijklmnopqrstuvwxyz ";
+export const WINDOW_SIZE = 5;
 
 export interface TrainingSample {
   input: Matrix;
@@ -38,6 +38,11 @@ function char_to_norm(char: string) {
   return VOCAB.length > 1 ? idx / (VOCAB.length - 1) : 0;
 }
 
+function char_to_one_hot(char: string, vocabLength: number): Matrix {
+  const idx = VOCAB.indexOf(char);
+  return Array.from({ length: vocabLength }, (_, i) => [i === idx ? 1 : 0]);
+}
+
 function norm_to_char(val: number) {
   if (!Number.isFinite(val)) return " ";
   const clamped = Math.min(Math.max(val, 0), 1);
@@ -45,6 +50,33 @@ function norm_to_char(val: number) {
   const safeIdx = Math.min(Math.max(rawIdx, 0), VOCAB.length - 1);
 
   return VOCAB[safeIdx] ?? " ";
+}
+
+function argmax_index(output: Matrix): number {
+  let bestIdx = 0;
+  let bestVal = -Infinity;
+
+  for (let i = 0; i < output.length; i++) {
+    const val = output[i]?.[0] ?? -Infinity;
+    if (val > bestVal) {
+      bestVal = val;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
+}
+
+function pick_from_top_k(output: Matrix, k: number = 4, jitter: number = 0.2): number {
+  const scored = output.map((row, idx) => ({
+    idx,
+    val: (row?.[0] ?? -Infinity) + (Math.random() - 0.5) * jitter,
+  }));
+
+  scored.sort((a, b) => b.val - a.val);
+  const top = scored.slice(0, Math.min(k, scored.length));
+  const chosen = top[Math.floor(Math.random() * top.length)];
+  return chosen ? chosen.idx : 0;
 }
 
 export function train(layers: Layer[], trainingData: TrainingSample[], options: TrainOptions) {
@@ -74,6 +106,12 @@ export function train(layers: Layer[], trainingData: TrainingSample[], options: 
       // Compute loss: L = (a - y)^2
       const output = activations[activations.length - 1];
       last_output = output;
+
+      if (output.length !== target.length || (output[0]?.length ?? 0) !== (target[0]?.length ?? 0)) {
+        throw new Error(
+          `Output shape [${output.length}, ${output[0]?.length ?? 0}] does not match target shape [${target.length}, ${target[0]?.length ?? 0}].`
+        );
+      }
 
       const loss =
         output.reduce(
@@ -202,38 +240,42 @@ export function split(samples: TrainingSample[], ratio: number = 0.8) {
   };
 }
 
-export function generate_self_text(layers: Layer[], seed: string, steps: number = 25) {
-  let generated = seed.toLowerCase();
+export function generate_self_text(layers: Layer[], seed: string, steps: number = 60): string {
+  let generated = seed.length < WINDOW_SIZE
+    ? seed.repeat(Math.ceil(WINDOW_SIZE / Math.max(1, seed.length))).slice(0, WINDOW_SIZE)
+    : seed;
 
-  for (let i = 0; i < steps; i++) {
-    const context = generated
-      .slice(-WINDOW_SIZE)
-      .padStart(WINDOW_SIZE, " ");
+  for (let step = 0; step < steps; step++) {
+    const windowStr = generated.slice(-WINDOW_SIZE);
+    const input: Matrix = [...windowStr].map((ch) => [char_to_norm(ch)]);
 
-    const input: Matrix = context.split("").map((ch) => [char_to_norm(ch)]);
-    const output = forward_pass(layers, input);
-    const nextChar = norm_to_char(output[0][0]);
+    let current: Matrix = input;
+    for (const layer of layers) {
+      current = layer.activate(current);
+    }
 
+    const bestIdx = pick_from_top_k(current, 3);
+    const nextChar = VOCAB[bestIdx] ?? " ";
     generated += nextChar;
   }
 
   return generated;
 }
 
-export function build_text_samples(texts: string[]): TrainingSample[] {
+export function build_text_samples(texts: string[], windowSize: number = WINDOW_SIZE): TrainingSample[] {
   const samples: TrainingSample[] = [];
 
-  for (const raw of texts) {
-    const text = raw.toLowerCase();
+  for (const text of texts) {
+    for (let i = 0; i <= text.length - windowSize - 1; i++) {
+      const windowStr = text.slice(i, i + windowSize);
+      const nextChar = text[i + windowSize];
 
-    for (let i = 0; i + WINDOW_SIZE < text.length; i++) {
-      const windowSlice = text.slice(i, i + WINDOW_SIZE);
-      const nextChar = text[i + WINDOW_SIZE];
+      // Skip characters outside VOCAB
+      if (!VOCAB.includes(nextChar)) continue;
+      if ([...windowStr].some((ch) => !VOCAB.includes(ch))) continue;
 
-      const input: Matrix = windowSlice
-        .split("")
-        .map((ch) => [char_to_norm(ch)]);
-      const target: Matrix = [[char_to_norm(nextChar)]];
+      const input: Matrix = [...windowStr].map((ch) => [char_to_norm(ch)]);
+      const target: Matrix = char_to_one_hot(nextChar, VOCAB.length);
 
       samples.push({ input, target });
     }
