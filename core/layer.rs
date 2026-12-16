@@ -9,8 +9,8 @@ use crate::core::neuron::ActivationFn;
 use crate::core::activation::relu;
 
 pub struct Layer {
-    neurons: Vec<Neuron>,
-    activation_fn: ActivationFn,
+    pub(crate) neurons: Vec<Neuron>,
+    pub(crate) activation_fn: ActivationFn,
 }
 
 impl Layer {
