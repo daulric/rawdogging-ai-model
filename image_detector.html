@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cat vs Dog Image Detector</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --cat: #f59e0b;
+      --dog: #34d399;
+      --error: #f87171;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 2rem 1rem 4rem;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    header {
+      margin-bottom: 2rem;
+    }
+
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.75rem;
+      font-weight: 700;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .upload-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+    }
+
+    .card h2 {
+      margin: 0 0 0.35rem;
+      font-size: 1.05rem;
+    }
+
+    .card p {
+      margin: 0 0 1rem;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .dropzone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 1.4rem 1rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      background: var(--surface-alt);
+    }
+
+    .dropzone:hover,
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+    }
+
+    .dropzone input {
+      display: none;
+    }
+
+    .dropzone strong {
+      font-size: 0.9rem;
+      color: var(--accent);
+    }
+
+    .dropzone span {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .status {
+      margin-top: 0.85rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    .status.ok {
+      color: var(--dog);
+    }
+
+    .status.err {
+      color: var(--error);
+    }
+
+    .results-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 1.5rem 0 1rem;
+      gap: 1rem;
+    }
+
+    .results-header h2 {
+      margin: 0;
+      font-size: 1.15rem;
+    }
+
+    .clear-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 0.4rem 0.75rem;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+
+    .clear-btn:hover {
+      border-color: var(--text);
+      color: var(--text);
+    }
+
+    .results-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+
+    .result-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .preview-row {
+      display: grid;
+      grid-template-columns: 1fr 84px;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      height: 170px;
+    }
+
+    .preview-main {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .preview-gray-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem;
+      border-left: 1px solid var(--border);
+      padding: 0.5rem;
+    }
+
+    .preview-gray {
+      width: 56px;
+      height: 56px;
+      image-rendering: pixelated;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+
+    .preview-gray-wrap span {
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .result-body {
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .filename {
+      font-size: 0.8rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .prediction {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+
+    .badge {
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .badge.cat {
+      background: rgba(245, 158, 11, 0.16);
+      color: var(--cat);
+    }
+
+    .badge.dog {
+      background: rgba(52, 211, 153, 0.16);
+      color: var(--dog);
+    }
+
+    .badge.pending {
+      background: rgba(148, 163, 184, 0.16);
+      color: var(--muted);
+    }
+
+    .prob-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      font-size: 0.8rem;
+    }
+
+    .prob-label {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+    }
+
+    .bar-bg {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+
+    .bar-fill.cat {
+      background: var(--cat);
+    }
+
+    .bar-fill.dog {
+      background: var(--dog);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 2.5rem 1rem;
+      color: var(--muted);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      font-size: 0.9rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Cat vs Dog Image Detector</h1>
+      <p class="subtitle">
+        Upload <code>out/image_weights.json</code> exported by <code>image_detection.rs</code> and one or more images to run inference in your browser.
+      </p>
+    </header>
+
+    <div class="upload-grid">
+      <div class="card">
+        <h2>1. Upload Weights JSON</h2>
+        <p>Select <code>out/image_weights.json</code> from your trained model.</p>
+        <label class="dropzone" id="weightsDropzone">
+          <input type="file" id="weightsInput" accept=".json,application/json" />
+          <strong>Choose weights JSON</strong>
+          <span>or drag and drop here</span>
+        </label>
+        <div class="status" id="weightsStatus">No weights loaded yet.</div>
+      </div>
+
+      <div class="card">
+        <h2>2. Upload Images</h2>
+        <p>Images are resized to 28×28 grayscale to match training.</p>
+        <label class="dropzone" id="imagesDropzone">
+          <input type="file" id="imagesInput" accept="image/*" multiple />
+          <strong>Choose image(s)</strong>
+          <span>or drag and drop cat/dog photos here</span>
+        </label>
+        <div class="status" id="imagesStatus">No images uploaded yet.</div>
+      </div>
+    </div>
+
+    <div class="results-header">
+      <h2>Predictions</h2>
+      <button class="clear-btn" id="clearBtn" type="button" hidden>Clear images</button>
+    </div>
+
+    <div id="resultsContainer" class="empty-state">
+      Upload weights and images above to see predictions.
+    </div>
+  </div>
+
+  <script>
+    const IMG_WIDTH = 28;
+    const IMG_HEIGHT = 28;
+    const CLASS_NAMES = ["cat", "dog"];
+
+    let loadedLayers = null;
+    let uploadedImages = [];
+
+    const weightsInput = document.getElementById("weightsInput");
+    const weightsDropzone = document.getElementById("weightsDropzone");
+    const weightsStatus = document.getElementById("weightsStatus");
+
+    const imagesInput = document.getElementById("imagesInput");
+    const imagesDropzone = document.getElementById("imagesDropzone");
+    const imagesStatus = document.getElementById("imagesStatus");
+
+    const resultsContainer = document.getElementById("resultsContainer");
+    const clearBtn = document.getElementById("clearBtn");
+
+    function setupDropzone(dropzone, input, onFiles) {
+      input.addEventListener("change", (e) => {
+        if (e.target.files?.length) onFiles(e.target.files);
+      });
+
+      dropzone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+
+      dropzone.addEventListener("dragleave", () => {
+        dropzone.classList.remove("dragover");
+      });
+
+      dropzone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        if (e.dataTransfer.files?.length) onFiles(e.dataTransfer.files);
+      });
+    }
+
+    function validateAndSortLayers(raw) {
+      if (!Array.isArray(raw) || raw.length === 0) {
+        throw new Error("Expected a non-empty JSON array of layers.");
+      }
+
+      const layers = [...raw].sort((a, b) => (a.layer_index ?? 0) - (b.layer_index ?? 0));
+      for (const layer of layers) {
+        if (!Array.isArray(layer.neurons) || layer.neurons.length === 0) {
+          throw new Error(`Layer ${layer.layer_index ?? "?"} has no neurons.`);
+        }
+        for (const neuron of layer.neurons) {
+          if (!Array.isArray(neuron.weights) || typeof neuron.bias !== "number") {
+            throw new Error("Each neuron must have a weights array and numeric bias.");
+          }
+        }
+      }
+
+      const expectedInputs = IMG_WIDTH * IMG_HEIGHT;
+      const firstInputLen = layers[0].neurons[0].weights.length;
+      if (firstInputLen !== expectedInputs) {
+        throw new Error(
+          `Expected ${expectedInputs} inputs (28x28), but layer 0 has ${firstInputLen}.`
+        );
+      }
+
+      const outputLen = layers[layers.length - 1].neurons.length;
+      if (outputLen !== CLASS_NAMES.length) {
+        throw new Error(
+          `Expected ${CLASS_NAMES.length} output neurons (${CLASS_NAMES.join(", ")}), got ${outputLen}.`
+        );
+      }
+
+      return layers;
+    }
+
+    function softmax(logits) {
+      const maxVal = Math.max(...logits);
+      const exps = logits.map((v) => Math.exp(v - maxVal));
+      const sum = exps.reduce((a, b) => a + b, 0) || 1.0;
+      return exps.map((e) => e / sum);
+    }
+
+    function forwardPass(layers, inputVector) {
+      let current = inputVector;
+
+      for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
+        const layer = layers[layerIdx];
+        const isLast = layerIdx === layers.length - 1;
+        const zValues = new Array(layer.neurons.length);
+
+        for (let n = 0; n < layer.neurons.length; n++) {
+          const neuron = layer.neurons[n];
+          let z = neuron.bias;
+          const w = neuron.weights;
+          for (let i = 0; i < w.length; i++) {
+            z += w[i] * (current[i] ?? 0);
+          }
+          zValues[n] = z;
+        }
+
+        current = isLast ? softmax(zValues) : zValues.map((z) => Math.max(0, z));
+      }
+
+      return current;
+    }
+
+    function preprocessImage(file) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = IMG_WIDTH;
+          canvas.height = IMG_HEIGHT;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, IMG_WIDTH, IMG_HEIGHT);
+
+          const imageData = ctx.getImageData(0, 0, IMG_WIDTH, IMG_HEIGHT);
+          const pixels = imageData.data;
+          const inputVector = new Array(IMG_WIDTH * IMG_HEIGHT);
+
+          for (let i = 0; i < inputVector.length; i++) {
+            const offset = i * 4;
+            const r = pixels[offset];
+            const g = pixels[offset + 1];
+            const b = pixels[offset + 2];
+            // Match `image::DynamicImage::to_luma8()` (Rec. 601 luma)
+            const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            inputVector[i] = luma / 255.0;
+
+            const gray = Math.round(luma);
+            pixels[offset] = gray;
+            pixels[offset + 1] = gray;
+            pixels[offset + 2] = gray;
+            pixels[offset + 3] = 255;
+          }
+
+          ctx.putImageData(imageData, 0, 0);
+          const grayUrl = canvas.toDataURL();
+
+          resolve({
+            name: file.name,
+            previewUrl: url,
+            grayUrl,
+            inputVector,
+          });
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error(`Could not decode image: ${file.name}`));
+        };
+        img.src = url;
+      });
+    }
+
+    function renderResults() {
+      if (uploadedImages.length === 0) {
+        clearBtn.hidden = true;
+        resultsContainer.className = "empty-state";
+        resultsContainer.innerHTML = "Upload weights and images above to see predictions.";
+        return;
+      }
+
+      clearBtn.hidden = false;
+      resultsContainer.className = "results-grid";
+      resultsContainer.innerHTML = "";
+
+      for (const item of uploadedImages) {
+        const card = document.createElement("div");
+        card.className = "result-card";
+
+        let badgeClass = "pending";
+        let labelText = "Waiting for weights";
+        let confidenceText = "—";
+        let catPct = 0;
+        let dogPct = 0;
+
+        if (loadedLayers) {
+          const probs = forwardPass(loadedLayers, item.inputVector);
+          catPct = (probs[0] ?? 0) * 100;
+          dogPct = (probs[1] ?? 0) * 100;
+          const bestIdx = probs[0] >= probs[1] ? 0 : 1;
+          badgeClass = CLASS_NAMES[bestIdx];
+          labelText = CLASS_NAMES[bestIdx];
+          confidenceText = `${(probs[bestIdx] * 100).toFixed(1)}%`;
+        }
+
+        card.innerHTML = `
+          <div class="preview-row">
+            <img class="preview-main" src="${item.previewUrl}" alt="${item.name}" />
+            <div class="preview-gray-wrap">
+              <img class="preview-gray" src="${item.grayUrl}" alt="28x28 grayscale" />
+              <span>28×28 input</span>
+            </div>
+          </div>
+          <div class="result-body">
+            <div class="filename" title="${item.name}">${item.name}</div>
+            <div class="prediction">
+              <span class="badge ${badgeClass}">${labelText}</span>
+              <span>${confidenceText}</span>
+            </div>
+            <div class="prob-row">
+              <div class="prob-label"><span>Cat</span><span>${catPct.toFixed(1)}%</span></div>
+              <div class="bar-bg"><div class="bar-fill cat" style="width: ${catPct.toFixed(1)}%"></div></div>
+            </div>
+            <div class="prob-row">
+              <div class="prob-label"><span>Dog</span><span>${dogPct.toFixed(1)}%</span></div>
+              <div class="bar-bg"><div class="bar-fill dog" style="width: ${dogPct.toFixed(1)}%"></div></div>
+            </div>
+          </div>
+        `;
+        resultsContainer.appendChild(card);
+      }
+    }
+
+    setupDropzone(weightsDropzone, weightsInput, async (files) => {
+      const file = files[0];
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        loadedLayers = validateAndSortLayers(parsed);
+
+        const shape = loadedLayers.map((l) => l.neurons.length).join(" → ");
+        const totalParams = loadedLayers.reduce(
+          (sum, l) => sum + l.neurons.reduce((s, n) => s + n.weights.length + 1, 0),
+          0
+        );
+        weightsStatus.className = "status ok";
+        weightsStatus.textContent = `Loaded ${file.name} (${IMG_WIDTH * IMG_HEIGHT} → ${shape}, ${totalParams.toLocaleString()} params).`;
+        renderResults();
+      } catch (err) {
+        loadedLayers = null;
+        weightsStatus.className = "status err";
+        weightsStatus.textContent = `Error: ${err.message}`;
+        renderResults();
+      }
+    });
+
+    setupDropzone(imagesDropzone, imagesInput, async (files) => {
+      try {
+        const processed = await Promise.all([...files].map(preprocessImage));
+        uploadedImages = [...uploadedImages, ...processed];
+        imagesStatus.className = "status ok";
+        imagesStatus.textContent = `${uploadedImages.length} image(s) ready.`;
+        renderResults();
+      } catch (err) {
+        imagesStatus.className = "status err";
+        imagesStatus.textContent = err.message;
+      }
+    });
+
+    clearBtn.addEventListener("click", () => {
+      for (const item of uploadedImages) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+      uploadedImages = [];
+      imagesInput.value = "";
+      imagesStatus.className = "status";
+      imagesStatus.textContent = "No images uploaded yet.";
+      renderResults();
+    });
+  </script>
+</body>
+</html>

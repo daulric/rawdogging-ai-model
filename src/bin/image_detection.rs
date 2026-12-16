@@ -130,9 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut layers,
         &train_set,
         TrainOptions {
-            epochs: 50,
+            epochs: 100,
             learning_rate: 0.01,
-            log_every: Some(5),
+            log_every: Some(1),
         },
     )?;
 

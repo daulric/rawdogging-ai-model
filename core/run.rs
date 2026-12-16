@@ -87,7 +87,7 @@ fn shuffle_array<T: Clone>(items: &[T]) -> Vec<T> {
     return copied_arr;
 }
 
-pub pub fn forward_pass(layers: &mut [Layer], input: &Matrix) -> Matrix {
+pub fn forward_pass(layers: &mut [Layer], input: &Matrix) -> Matrix {
     let mut current = input.clone();
     
     for layer in layers {
