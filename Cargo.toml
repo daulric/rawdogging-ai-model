@@ -8,3 +8,4 @@ name = "rawdogging-ai-model"
 path = "main.rs"
 
 [dependencies]
+rand = "0.9"
