@@ -35,10 +35,12 @@ impl Neuron {
         })
     }
 
+    // set the bias manually
     pub fn set_bias(&mut self, bias: f64) {
         self.bias = bias;
     }
 
+    // set the weights manually
     pub fn set_weights(&mut self, weights: Matrix) -> Result<(), &'static str> {
         if weights.len() != 1 || weights[0].len() != self.weights[0].len() {
             return Err("Weights matrix must be of shape [1, inputSize].");
