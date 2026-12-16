@@ -6,11 +6,11 @@ use crate::core::activation::relu;
 pub type ActivationFn = fn(matrix: &Matrix) -> Matrix;
 
 pub struct Neuron {
-    weights: Matrix,
-    bias: f64,
-    activation_fn: ActivationFn,
-    last_z: Matrix,
-    last_output: Option<Matrix>
+    pub(crate) weights: Matrix,
+    pub(crate) bias: f64,
+    pub(crate) activation_fn: ActivationFn,
+    pub(crate) last_z: Matrix,
+    pub(crate) last_output: Option<Matrix>
 }
 
 impl Neuron {
@@ -36,8 +36,9 @@ impl Neuron {
     }
 
     // set the bias manually
-    pub fn set_bias(&mut self, bias: f64) {
+    pub fn set_bias(&mut self, bias: f64) -> Result<(), &'static str> {
         self.bias = bias;
+        return Ok(());
     }
 
     // set the weights manually
