@@ -1,5 +1,5 @@
-import { train, softmax, ReLU, Layer, generate_self_text, build_text_samples, WINDOW_SIZE, VOCAB, split } from './core';
-import { get_data_set_txt, get_text_to_arr, save_to_file } from "./aggregation"
+import { train, softmax, ReLU, Layer, generate_self_text, build_text_samples, WINDOW_SIZE, VOCAB, split } from '@/core';
+import { get_data_set_txt, get_text_to_arr, save_to_file } from "@/aggregation"
 
 // text generation
 const content = get_data_set_txt("./data/Random English Sentences.txt");

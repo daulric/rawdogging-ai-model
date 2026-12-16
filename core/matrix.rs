@@ -1,5 +1,4 @@
 #![allow(dead_code)]
-
 pub type Matrix = Vec<Vec<f64>>;
 
 pub fn create_matrix(rows: usize, cols: usize, fill_value: Option<f64>) -> Matrix {

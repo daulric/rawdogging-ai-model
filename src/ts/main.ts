@@ -1,4 +1,4 @@
-import { train, sigmoid, Layer , split, test } from './core';
+import { train, sigmoid, Layer , split, test } from '@/core';
 
 // Example usage:
 const size = 3; // Number of inputs to the neuron

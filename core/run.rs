@@ -5,19 +5,22 @@ use crate::core::matrix::Matrix;
 use crate::core::layer::{ Layer};
 use crate::core::activation::{ relu, sigmoid, softmax };
 
-const VOCAB: &str = "abcdefghijklmnopqrstuvwxyz .";
-const WINDOW_SIZE: usize = 12;
+pub const VOCAB: &str = "abcdefghijklmnopqrstuvwxyz .";
+pub const WINDOW_SIZE: usize = 12;
 
+#[derive(Debug, serde::Serialize)]
 pub struct LiteNeuron {
     pub weights: Vec<f64>,
     pub bias: f64,
 }
 
+#[derive(Debug, serde::Serialize)]
 pub struct SerializedLayer {
     pub layer_index: usize,
     pub neurons: Vec<LiteNeuron>
 }
 
+#[derive(Debug)]
 pub struct Parameters {
     pub total_params: usize,
     pub total_weights: usize,
@@ -25,6 +28,7 @@ pub struct Parameters {
     pub per_layer: Vec<LayerParams>,
 }
 
+#[derive(Debug)]
 pub struct LayerParams {
     pub layer: usize,
     pub inputs: usize,
@@ -83,7 +87,7 @@ fn shuffle_array<T: Clone>(items: &[T]) -> Vec<T> {
     return copied_arr;
 }
 
-fn forward_pass(layers: &mut [Layer], input: &Matrix) -> Matrix {
+pub pub fn forward_pass(layers: &mut [Layer], input: &Matrix) -> Matrix {
     let mut current = input.clone();
     
     for layer in layers {
