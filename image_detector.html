@@ -178,11 +178,24 @@
       height: 170px;
     }
 
+    .preview-main-wrap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
     .preview-main {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: fill;
       display: block;
+    }
+
+    .preview-gray-box {
+      position: relative;
+      width: 56px;
+      height: 56px;
     }
 
     .preview-gray-wrap {
@@ -201,6 +214,15 @@
       image-rendering: pixelated;
       border: 1px solid var(--border);
       border-radius: 4px;
+      display: block;
+    }
+
+    .circle-overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
     }
 
     .preview-gray-wrap span {
@@ -322,7 +344,7 @@
 
       <div class="card">
         <h2>2. Upload Images</h2>
-        <p>Images are resized to 28×28 grayscale to match training.</p>
+        <p id="imagesHint">Images are resized to grayscale to match your loaded weights.</p>
         <label class="dropzone" id="imagesDropzone">
           <input type="file" id="imagesInput" accept="image/*" multiple />
           <strong>Choose image(s)</strong>
@@ -343,8 +365,8 @@
   </div>
 
   <script>
-    const IMG_WIDTH = 28;
-    const IMG_HEIGHT = 28;
+    let imgWidth = 28;
+    let imgHeight = 28;
     const CLASS_NAMES = ["cat", "dog"];
 
     let loadedLayers = null;
@@ -357,6 +379,7 @@
     const imagesInput = document.getElementById("imagesInput");
     const imagesDropzone = document.getElementById("imagesDropzone");
     const imagesStatus = document.getElementById("imagesStatus");
+    const imagesHint = document.getElementById("imagesHint");
 
     const resultsContainer = document.getElementById("resultsContainer");
     const clearBtn = document.getElementById("clearBtn");
@@ -399,11 +422,11 @@
         }
       }
 
-      const expectedInputs = IMG_WIDTH * IMG_HEIGHT;
       const firstInputLen = layers[0].neurons[0].weights.length;
-      if (firstInputLen !== expectedInputs) {
+      const side = Math.round(Math.sqrt(firstInputLen));
+      if (side <= 0 || side * side !== firstInputLen) {
         throw new Error(
-          `Expected ${expectedInputs} inputs (28x28), but layer 0 has ${firstInputLen}.`
+          `Layer 0 has ${firstInputLen} inputs, which is not a square grayscale image (W×W).`
         );
       }
 
@@ -414,7 +437,7 @@
         );
       }
 
-      return layers;
+      return { layers, width: side, height: side };
     }
 
     function softmax(logits) {
@@ -424,8 +447,9 @@
       return exps.map((e) => e / sum);
     }
 
-    function forwardPass(layers, inputVector) {
+    function forwardPassWithTrace(layers, inputVector) {
       let current = inputVector;
+      const zHistory = [];
 
       for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
         const layer = layers[layerIdx];
@@ -442,26 +466,108 @@
           zValues[n] = z;
         }
 
+        zHistory.push(zValues);
         current = isLast ? softmax(zValues) : zValues.map((z) => Math.max(0, z));
       }
 
-      return current;
+      return { probs: current, zHistory };
     }
 
-    function preprocessImage(file) {
+    // Backpropagate the winning class logit to the 28x28 input to locate what the model focused on
+    function computeFocusCircle(layers, inputVector, zHistory, targetIdx) {
+      const outputLayer = layers[layers.length - 1];
+      let dCurr = new Array(outputLayer.neurons.length).fill(0);
+      dCurr[targetIdx] = 1.0;
+
+      for (let layerIdx = layers.length - 1; layerIdx >= 0; layerIdx--) {
+        const layer = layers[layerIdx];
+        const isLast = layerIdx === layers.length - 1;
+        const zValues = zHistory[layerIdx];
+        const prevLen = layer.neurons[0].weights.length;
+        const dPrev = new Array(prevLen).fill(0);
+
+        for (let n = 0; n < layer.neurons.length; n++) {
+          const localGrad = isLast ? dCurr[n] : (zValues[n] > 0 ? dCurr[n] : 0);
+          if (localGrad === 0) continue;
+          const w = layer.neurons[n].weights;
+          for (let i = 0; i < w.length; i++) {
+            dPrev[i] += w[i] * localGrad;
+          }
+        }
+
+        dCurr = dPrev;
+      }
+
+      let maxScore = 0;
+      const scores = new Array(inputVector.length);
+      for (let i = 0; i < inputVector.length; i++) {
+        const s = Math.abs(dCurr[i] * inputVector[i]);
+        scores[i] = s;
+        if (s > maxScore) maxScore = s;
+      }
+
+      if (maxScore === 0) {
+        for (let i = 0; i < dCurr.length; i++) {
+          const s = Math.abs(dCurr[i]);
+          scores[i] = s;
+          if (s > maxScore) maxScore = s;
+        }
+      }
+
+      if (maxScore === 0) {
+        return { cx: imgWidth / 2, cy: imgHeight / 2, r: imgWidth * 0.28 };
+      }
+
+      const threshold = maxScore * 0.45;
+      let weightSum = 0;
+      let sumX = 0;
+      let sumY = 0;
+
+      for (let y = 0; y < imgHeight; y++) {
+        for (let x = 0; x < imgWidth; x++) {
+          const s = scores[y * imgWidth + x];
+          if (s >= threshold) {
+            weightSum += s;
+            sumX += (x + 0.5) * s;
+            sumY += (y + 0.5) * s;
+          }
+        }
+      }
+
+      const cx = sumX / weightSum;
+      const cy = sumY / weightSum;
+
+      let varSum = 0;
+      for (let y = 0; y < imgHeight; y++) {
+        for (let x = 0; x < imgWidth; x++) {
+          const s = scores[y * imgWidth + x];
+          if (s >= threshold) {
+            const dx = (x + 0.5) - cx;
+            const dy = (y + 0.5) - cy;
+            varSum += (dx * dx + dy * dy) * s;
+          }
+        }
+      }
+
+      const rmsRadius = Math.sqrt(varSum / weightSum) * 1.6;
+      const r = Math.min(imgWidth * 0.42, Math.max(imgWidth * 0.12, rmsRadius));
+      return { cx, cy, r };
+    }
+
+    function preprocessImage(file, existingPreviewUrl = null) {
       return new Promise((resolve, reject) => {
-        const url = URL.createObjectURL(file);
+        const url = existingPreviewUrl || URL.createObjectURL(file);
         const img = new Image();
         img.onload = () => {
           const canvas = document.createElement("canvas");
-          canvas.width = IMG_WIDTH;
-          canvas.height = IMG_HEIGHT;
+          canvas.width = imgWidth;
+          canvas.height = imgHeight;
           const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, IMG_WIDTH, IMG_HEIGHT);
+          ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
 
-          const imageData = ctx.getImageData(0, 0, IMG_WIDTH, IMG_HEIGHT);
+          const imageData = ctx.getImageData(0, 0, imgWidth, imgHeight);
           const pixels = imageData.data;
-          const inputVector = new Array(IMG_WIDTH * IMG_HEIGHT);
+          const inputVector = new Array(imgWidth * imgHeight);
 
           for (let i = 0; i < inputVector.length; i++) {
             const offset = i * 4;
@@ -483,6 +589,7 @@
           const grayUrl = canvas.toDataURL();
 
           resolve({
+            file,
             name: file.name,
             previewUrl: url,
             grayUrl,
@@ -490,7 +597,7 @@
           });
         };
         img.onerror = () => {
-          URL.revokeObjectURL(url);
+          if (!existingPreviewUrl) URL.revokeObjectURL(url);
           reject(new Error(`Could not decode image: ${file.name}`));
         };
         img.src = url;
@@ -518,23 +625,46 @@
         let confidenceText = "—";
         let catPct = 0;
         let dogPct = 0;
+        let circleSvg = "";
 
         if (loadedLayers) {
-          const probs = forwardPass(loadedLayers, item.inputVector);
+          const { probs, zHistory } = forwardPassWithTrace(loadedLayers, item.inputVector);
           catPct = (probs[0] ?? 0) * 100;
           dogPct = (probs[1] ?? 0) * 100;
           const bestIdx = probs[0] >= probs[1] ? 0 : 1;
           badgeClass = CLASS_NAMES[bestIdx];
           labelText = CLASS_NAMES[bestIdx];
           confidenceText = `${(probs[bestIdx] * 100).toFixed(1)}%`;
+
+          const { cx, cy, r } = computeFocusCircle(loadedLayers, item.inputVector, zHistory, bestIdx);
+          const strokeColor = bestIdx === 0 ? "#f59e0b" : "#34d399";
+          circleSvg = `
+            <svg class="circle-overlay" viewBox="0 0 ${imgWidth} ${imgHeight}" preserveAspectRatio="none">
+              <circle
+                cx="${cx.toFixed(2)}"
+                cy="${cy.toFixed(2)}"
+                r="${r.toFixed(2)}"
+                fill="rgba(255, 255, 255, 0.08)"
+                stroke="${strokeColor}"
+                stroke-width="2.5"
+                vector-effect="non-scaling-stroke"
+              />
+            </svg>
+          `;
         }
 
         card.innerHTML = `
           <div class="preview-row">
-            <img class="preview-main" src="${item.previewUrl}" alt="${item.name}" />
+            <div class="preview-main-wrap">
+              <img class="preview-main" src="${item.previewUrl}" alt="${item.name}" />
+              ${circleSvg}
+            </div>
             <div class="preview-gray-wrap">
-              <img class="preview-gray" src="${item.grayUrl}" alt="28x28 grayscale" />
-              <span>28×28 input</span>
+              <div class="preview-gray-box">
+                <img class="preview-gray" src="${item.grayUrl}" alt="${imgWidth}x${imgHeight} grayscale" />
+                ${circleSvg}
+              </div>
+              <span>${imgWidth}×${imgHeight} input</span>
             </div>
           </div>
           <div class="result-body">
@@ -562,7 +692,18 @@
       try {
         const text = await file.text();
         const parsed = JSON.parse(text);
-        loadedLayers = validateAndSortLayers(parsed);
+        const validated = validateAndSortLayers(parsed);
+        loadedLayers = validated.layers;
+        imgWidth = validated.width;
+        imgHeight = validated.height;
+
+        if (uploadedImages.length > 0) {
+          uploadedImages = await Promise.all(
+            uploadedImages.map((item) => preprocessImage(item.file, item.previewUrl))
+          );
+        }
+
+        imagesHint.textContent = `Images are resized to ${imgWidth}×${imgHeight} grayscale to match your loaded weights.`;
 
         const shape = loadedLayers.map((l) => l.neurons.length).join(" → ");
         const totalParams = loadedLayers.reduce(
@@ -570,7 +711,7 @@
           0
         );
         weightsStatus.className = "status ok";
-        weightsStatus.textContent = `Loaded ${file.name} (${IMG_WIDTH * IMG_HEIGHT} → ${shape}, ${totalParams.toLocaleString()} params).`;
+        weightsStatus.textContent = `Loaded ${file.name} (${imgWidth}×${imgHeight} = ${imgWidth * imgHeight} → ${shape}, ${totalParams.toLocaleString()} params).`;
         renderResults();
       } catch (err) {
         loadedLayers = null;
