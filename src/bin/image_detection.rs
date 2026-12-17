@@ -11,8 +11,8 @@ use rawdogging_ai_model::core::run::{
     forward_pass, train, TrainOptions, TrainingSample,
 };
 
-const IMG_WIDTH: u32 = 32;
-const IMG_HEIGHT: u32 = 32;
+const IMG_WIDTH: u32 = 640;
+const IMG_HEIGHT: u32 = 640;
 
 // Keep track of each sample alongside its file path so we can print what each test image is
 #[derive(Clone)]
