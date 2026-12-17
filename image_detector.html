@@ -266,6 +266,7 @@
     .preview-gray-wrap span {
       font-size: 0.7rem;
       color: var(--muted);
+      text-align: center;
     }
 
     .result-body {
@@ -454,7 +455,8 @@
           throw new Error(`Layer ${layer.layer_index ?? "?"} has no neurons.`);
         }
         for (const neuron of layer.neurons) {
-          if (!Array.isArray(neuron.weights) || typeof neuron.bias !== "number") {
+          const isWeightsArray = Array.isArray(neuron.weights) || ArrayBuffer.isView(neuron.weights);
+          if (!isWeightsArray || typeof neuron.bias !== "number") {
             throw new Error("Each neuron must have a weights array and numeric bias.");
           }
         }
@@ -866,11 +868,365 @@
       }
     }
 
+    async function parseWeightsFileStreaming(file, onProgress) {
+      const layers = [];
+      const stack = [{ type: "root", phase: "value" }];
+
+      let inString = false;
+      let strEscape = false;
+      let strBuf = "";
+
+      let inNumber = false;
+      let numBuf = "";
+
+      let inLiteral = false;
+      let litBuf = "";
+
+      const isWs = (c) => c === 32 || c === 10 || c === 13 || c === 9;
+      const isNumBody = (c) =>
+        (c >= 48 && c <= 57) || c === 46 || c === 45 || c === 43 || c === 101 || c === 69;
+
+      const pushValue = (val) => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error("Unexpected trailing JSON value.");
+        if (top.type === "root") {
+          if (top.phase !== "value") throw new Error("Unexpected value at root.");
+          top.phase = "done";
+          return;
+        }
+        if (top.type === "weights") {
+          if (top.phase !== "value_or_end") throw new Error("Expected ',' or ']' in weights.");
+          if (typeof val !== "number" || Number.isNaN(val)) {
+            throw new Error("Weight value must be a valid number.");
+          }
+          if (top.len === top.buf.length) {
+            const next = new Float32Array(top.buf.length * 2);
+            next.set(top.buf);
+            top.buf = next;
+          }
+          top.buf[top.len++] = val;
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "layer") {
+          if (top.phase !== "value") throw new Error("Unexpected value in layer object.");
+          if (top.key === "layer_index" || top.key === "layerIndex") {
+            top.obj.layer_index = val;
+          }
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "neuron") {
+          if (top.phase !== "value") throw new Error("Unexpected value in neuron object.");
+          if (top.key === "bias") {
+            top.obj.bias = val;
+          }
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "skip_arr") {
+          if (top.phase !== "value_or_end") throw new Error("Unexpected value in array.");
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "skip_obj") {
+          if (top.phase !== "value") throw new Error("Unexpected value in object.");
+          top.phase = "comma_or_end";
+          return;
+        }
+        throw new Error("Unexpected value in JSON.");
+      };
+
+      const getCurrentLayer = () => {
+        for (let i = stack.length - 1; i >= 0; i--) {
+          if (stack[i].type === "layer") return stack[i].obj;
+        }
+        return null;
+      };
+
+      const openObject = () => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error("Unexpected '{'.");
+        if (top.type === "layers" && top.phase === "value_or_end") {
+          stack.push({
+            type: "layer",
+            phase: "key_or_end",
+            key: "",
+            obj: { layer_index: layers.length, neurons: [] },
+          });
+        } else if (top.type === "neurons" && top.phase === "value_or_end") {
+          stack.push({
+            type: "neuron",
+            phase: "key_or_end",
+            key: "",
+            obj: { weights: null, bias: null },
+          });
+        } else if (
+          (top.type === "skip_arr" && top.phase === "value_or_end") ||
+          ((top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
+            top.phase === "value")
+        ) {
+          stack.push({ type: "skip_obj", phase: "key_or_end", key: "" });
+        } else {
+          throw new Error("Unexpected '{' in JSON.");
+        }
+      };
+
+      const openArray = () => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error("Unexpected '['.");
+        if (top.type === "root" && top.phase === "value") {
+          stack.push({ type: "layers", phase: "value_or_end" });
+        } else if (top.type === "layer" && top.phase === "value" && top.key === "neurons") {
+          stack.push({ type: "neurons", phase: "value_or_end", arr: top.obj.neurons });
+        } else if (top.type === "neuron" && top.phase === "value" && top.key === "weights") {
+          const curLayer = getCurrentLayer();
+          const expectedLen = curLayer?.neurons?.[0]?.weights?.length || 1024;
+          stack.push({
+            type: "weights",
+            phase: "value_or_end",
+            buf: new Float32Array(expectedLen),
+            len: 0,
+            neuron: top.obj,
+          });
+        } else if (
+          (top.type === "skip_arr" && top.phase === "value_or_end") ||
+          ((top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
+            top.phase === "value")
+        ) {
+          stack.push({ type: "skip_arr", phase: "value_or_end" });
+        } else {
+          throw new Error("Unexpected '[' in JSON.");
+        }
+      };
+
+      const closeFrame = (expectedKind) => {
+        const frame = stack.pop();
+        if (!frame) throw new Error("Unexpected closing bracket.");
+        const isObj =
+          frame.type === "layer" || frame.type === "neuron" || frame.type === "skip_obj";
+        const isArr =
+          frame.type === "layers" ||
+          frame.type === "neurons" ||
+          frame.type === "weights" ||
+          frame.type === "skip_arr";
+
+        if (expectedKind === "}" && !isObj) throw new Error("Unexpected '}'.");
+        if (expectedKind === "]" && !isArr) throw new Error("Unexpected ']'.");
+        if (isObj && frame.phase !== "key_or_end" && frame.phase !== "comma_or_end") {
+          throw new Error("Unexpected '}' in object.");
+        }
+        if (isArr && frame.phase !== "value_or_end" && frame.phase !== "comma_or_end") {
+          throw new Error("Unexpected ']' in array.");
+        }
+
+        if (frame.type === "weights") {
+          frame.neuron.weights =
+            frame.len === frame.buf.length ? frame.buf : frame.buf.slice(0, frame.len);
+        } else if (frame.type === "neuron") {
+          const curLayer = getCurrentLayer();
+          if (!curLayer) throw new Error("Neuron outside layer.");
+          curLayer.neurons.push(frame.obj);
+        } else if (frame.type === "layer") {
+          layers.push(frame.obj);
+        }
+
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          parent.phase = parent.type === "root" ? "done" : "comma_or_end";
+        }
+      };
+
+      const finishNumber = () => {
+        const num = Number(numBuf);
+        numBuf = "";
+        inNumber = false;
+        if (Number.isNaN(num)) throw new Error("Invalid number in JSON.");
+        pushValue(num);
+      };
+
+      const finishLiteral = () => {
+        const lit = litBuf;
+        litBuf = "";
+        inLiteral = false;
+        if (lit === "true") pushValue(true);
+        else if (lit === "false") pushValue(false);
+        else if (lit === "null") pushValue(null);
+        else throw new Error(`Unexpected token '${lit}' in JSON.`);
+      };
+
+      const finishString = (str) => {
+        const top = stack[stack.length - 1];
+        if (
+          top &&
+          (top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
+          top.phase === "key_or_end"
+        ) {
+          top.key = str;
+          top.phase = "colon";
+        } else {
+          pushValue(str);
+        }
+      };
+
+      const processChunk = (str) => {
+        let i = 0;
+        const n = str.length;
+        while (i < n) {
+          if (inString) {
+            if (strEscape) {
+              const esc = str[i++];
+              strEscape = false;
+              if (esc === "n") strBuf += "\n";
+              else if (esc === "r") strBuf += "\r";
+              else if (esc === "t") strBuf += "\t";
+              else strBuf += esc;
+              continue;
+            }
+            const start = i;
+            while (i < n) {
+              const c = str.charCodeAt(i);
+              if (c === 34 || c === 92) break;
+              i++;
+            }
+            if (i > start) strBuf += str.slice(start, i);
+            if (i >= n) break;
+            const c = str.charCodeAt(i++);
+            if (c === 92) {
+              strEscape = true;
+            } else {
+              inString = false;
+              const finished = strBuf;
+              strBuf = "";
+              finishString(finished);
+            }
+            continue;
+          }
+
+          if (inNumber) {
+            const start = i;
+            while (i < n && isNumBody(str.charCodeAt(i))) i++;
+            if (i > start) numBuf += str.slice(start, i);
+            if (i >= n) break;
+            finishNumber();
+            continue;
+          }
+
+          if (inLiteral) {
+            const start = i;
+            while (i < n) {
+              const c = str.charCodeAt(i);
+              if (c < 97 || c > 122) break;
+              i++;
+            }
+            if (i > start) litBuf += str.slice(start, i);
+            if (i >= n) break;
+            finishLiteral();
+            continue;
+          }
+
+          while (i < n && isWs(str.charCodeAt(i))) i++;
+          if (i >= n) break;
+
+          const c = str.charCodeAt(i);
+          if (c === 123) {
+            i++;
+            openObject();
+          } else if (c === 125) {
+            i++;
+            closeFrame("}");
+          } else if (c === 91) {
+            i++;
+            openArray();
+          } else if (c === 93) {
+            i++;
+            closeFrame("]");
+          } else if (c === 58) {
+            i++;
+            const top = stack[stack.length - 1];
+            if (!top || top.phase !== "colon") throw new Error("Unexpected ':' in JSON.");
+            top.phase = "value";
+          } else if (c === 44) {
+            i++;
+            const top = stack[stack.length - 1];
+            if (!top || top.phase !== "comma_or_end") throw new Error("Unexpected ',' in JSON.");
+            top.phase =
+              top.type === "layer" || top.type === "neuron" || top.type === "skip_obj"
+                ? "key_or_end"
+                : "value_or_end";
+          } else if (c === 34) {
+            i++;
+            inString = true;
+            strEscape = false;
+            strBuf = "";
+          } else if (c === 45 || (c >= 48 && c <= 57)) {
+            inNumber = true;
+            const start = i++;
+            while (i < n && isNumBody(str.charCodeAt(i))) i++;
+            numBuf = str.slice(start, i);
+            if (i < n) finishNumber();
+          } else if (c === 116 || c === 102 || c === 110) {
+            inLiteral = true;
+            const start = i++;
+            while (i < n) {
+              const cc = str.charCodeAt(i);
+              if (cc < 97 || cc > 122) break;
+              i++;
+            }
+            litBuf = str.slice(start, i);
+            if (i < n) finishLiteral();
+          } else {
+            throw new Error(`Unexpected character '${str[i]}' in JSON.`);
+          }
+        }
+      };
+
+      const reader = file.stream().getReader();
+      const decoder = new TextDecoder();
+      let bytesRead = 0;
+      let lastYieldBytes = 0;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytesRead += value.byteLength;
+        processChunk(decoder.decode(value, { stream: true }));
+        if (bytesRead - lastYieldBytes >= 8 * 1024 * 1024) {
+          lastYieldBytes = bytesRead;
+          if (onProgress) onProgress(bytesRead, file.size);
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const tail = decoder.decode();
+      if (tail) processChunk(tail);
+      if (inNumber) finishNumber();
+      if (inLiteral) finishLiteral();
+      if (inString || stack.length !== 1 || stack[0].phase !== "done") {
+        throw new Error("Unexpected end of JSON input");
+      }
+
+      return layers;
+    }
+
+    let weightsLoadGen = 0;
+
     setupDropzone(weightsDropzone, weightsInput, async (files) => {
       const file = files[0];
+      const gen = ++weightsLoadGen;
+      const totalMB = (file.size / (1024 * 1024)).toFixed(1);
+      weightsStatus.className = "status";
+      weightsStatus.textContent = `Parsing ${file.name} (0.0 / ${totalMB} MB)...`;
+
       try {
-        const text = await file.text();
-        const parsed = JSON.parse(text);
+        const parsed = await parseWeightsFileStreaming(file, (loadedBytes, totalBytes) => {
+          if (gen !== weightsLoadGen) return;
+          const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+          const loadedMB = (loadedBytes / (1024 * 1024)).toFixed(1);
+          weightsStatus.textContent = `Parsing ${file.name}... ${pct}% (${loadedMB} / ${totalMB} MB)`;
+        });
+        if (gen !== weightsLoadGen) return;
+
         const validated = validateAndSortLayers(parsed);
         loadedLayers = validated.layers;
         imgWidth = validated.width;
@@ -890,9 +1246,10 @@
           0
         );
         weightsStatus.className = "status ok";
-        weightsStatus.textContent = `Loaded ${file.name} (${imgWidth}×${imgHeight} = ${imgWidth * imgHeight} → ${shape}, ${totalParams.toLocaleString()} params).`;
+        weightsStatus.textContent = `Loaded ${file.name} — ${imgWidth}×${imgHeight} (${(imgWidth * imgHeight).toLocaleString()} inputs) • Layers: ${shape} • ${totalParams.toLocaleString()} params`;
         renderResults();
       } catch (err) {
+        if (gen !== weightsLoadGen) return;
         loadedLayers = null;
         weightsStatus.className = "status err";
         weightsStatus.textContent = `Error: ${err.message}`;
