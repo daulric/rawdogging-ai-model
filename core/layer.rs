@@ -100,14 +100,9 @@ impl Layer {
                     let w = &neuron.weights[0];
                     let mut z = neuron.bias;
 
-                    for i in 0..w.len() {
-                        let input_val = inputs
-                            .get(i)
-                            .and_then(|row| row.first())
-                            .copied()
-                            .unwrap_or(0.0);
-
-                        z += w[i] * input_val;
+                    for (&weight, row) in w.iter().zip(inputs.iter()) {
+                        let input_val = row.first().copied().unwrap_or(0.0);
+                        z += weight * input_val;
                     }
 
                     neuron.last_z = vec![vec![z]];

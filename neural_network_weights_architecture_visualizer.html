@@ -57,15 +57,23 @@
     import { createRoot } from 'react-dom/client';
     import { Dialog } from '@base-ui/react/dialog';
 
+    const TEXT_VOCAB = 'abcdefghijklmnopqrstuvwxyz .';
+    const TEXT_WINDOW_SIZE = 12;
+
     /**
      * Parses and validates a neural network weights JSON array.
-     * Supports both full arrays and lightly truncated/trailing-comma snippets.
+     * Supports standard JSON as well as Rust Debug output (e.g. SerializedLayer / LiteNeuron).
      */
     function parseWeightsJson(rawText) {
       let cleaned = String(rawText || '').trim();
       if (!cleaned) {
         throw new Error('Please paste JSON or upload a .json file first.');
       }
+
+      // Normalize Rust Debug struct syntax (e.g. `SerializedLayer {`, `LiteNeuron {`) and unquoted keys
+      cleaned = cleaned
+        .replace(/\b[A-Za-z_][A-Za-z0-9_]*\s*\{/g, '{')
+        .replace(/([\{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/g, '$1"$2":');
 
       cleaned = cleaned.replace(/,\s*([}\]])/g, '$1');
 
@@ -106,8 +114,11 @@
         if (!layer || !Array.isArray(layer.neurons) || layer.neurons.length === 0) {
           throw new Error(`Layer ${lIdx} is missing a non-empty "neurons" array.`);
         }
+        const rawLayerIdx = typeof layer.layerIndex === 'number'
+          ? layer.layerIndex
+          : (typeof layer.layer_index === 'number' ? layer.layer_index : lIdx);
         return {
-          layerIndex: typeof layer.layerIndex === 'number' ? layer.layerIndex : lIdx,
+          layerIndex: rawLayerIdx,
           neurons: layer.neurons.map((neuron, nIdx) => {
             if (!neuron || !Array.isArray(neuron.weights) || neuron.weights.length === 0) {
               throw new Error(`Layer ${lIdx}, Neuron ${nIdx} is missing a non-empty "weights" array.`);
@@ -119,6 +130,111 @@
           }),
         };
       });
+    }
+
+    function encodeWindowOneHot(windowStr) {
+      const vec = new Array(TEXT_WINDOW_SIZE * TEXT_VOCAB.length).fill(0);
+      for (let i = 0; i < windowStr.length; i++) {
+        const ch = windowStr[i];
+        const idx = TEXT_VOCAB.indexOf(ch);
+        if (idx !== -1) {
+          vec[i * TEXT_VOCAB.length + idx] = 1;
+        }
+      }
+      return vec;
+    }
+
+    function forwardPassTextModel(model, inputVec) {
+      let current = inputVec;
+      for (let l = 0; l < model.length; l++) {
+        const layer = model[l];
+        const isLast = l === model.length - 1;
+        const z = new Array(layer.neurons.length);
+        for (let n = 0; n < layer.neurons.length; n++) {
+          const neuron = layer.neurons[n];
+          let sum = neuron.bias;
+          const w = neuron.weights;
+          for (let i = 0; i < w.length; i++) {
+            sum += w[i] * (current[i] || 0);
+          }
+          z[n] = isLast ? sum : Math.max(0, sum); // ReLU for hidden layers
+        }
+
+        if (isLast) {
+          // Softmax on output layer
+          let maxZ = -Infinity;
+          for (let i = 0; i < z.length; i++) {
+            if (z[i] > maxZ) maxZ = z[i];
+          }
+          let expSum = 0;
+          const probs = new Array(z.length);
+          for (let i = 0; i < z.length; i++) {
+            const e = Math.exp(z[i] - maxZ);
+            probs[i] = e;
+            expSum += e;
+          }
+          for (let i = 0; i < probs.length; i++) {
+            probs[i] /= expSum || 1;
+          }
+          current = probs;
+        } else {
+          current = z;
+        }
+      }
+      return current;
+    }
+
+    function sampleWithTemperature(probs, temperature = 0.7) {
+      if (temperature <= 0) {
+        let bestIdx = 0;
+        let bestVal = -Infinity;
+        for (let i = 0; i < probs.length; i++) {
+          if (probs[i] > bestVal) {
+            bestVal = probs[i];
+            bestIdx = i;
+          }
+        }
+        return bestIdx;
+      }
+
+      const logits = probs.map((p) => Math.log(Math.max(p ?? 1e-12, 1e-12)) / temperature);
+      const maxLogit = Math.max(...logits);
+      const weights = logits.map((l) => Math.exp(l - maxLogit));
+      const sum = weights.reduce((a, b) => a + b, 0);
+
+      let r = Math.random() * sum;
+      for (let i = 0; i < weights.length; i++) {
+        r -= weights[i];
+        if (r <= 0) return i;
+      }
+      return weights.length - 1;
+    }
+
+    function generateSentence(model, seed, steps = 80, temperature = 0.7) {
+      const cleanSeed = String(seed || '').toLowerCase();
+      let generated = cleanSeed.length < TEXT_WINDOW_SIZE
+        ? cleanSeed.padStart(TEXT_WINDOW_SIZE, ' ')
+        : cleanSeed;
+
+      let lastProbs = [];
+      for (let step = 0; step < steps; step++) {
+        const windowStr = generated.slice(-TEXT_WINDOW_SIZE);
+        const inputVec = encodeWindowOneHot(windowStr);
+        const probs = forwardPassTextModel(model, inputVec);
+        lastProbs = probs;
+        const nextIdx = sampleWithTemperature(probs, temperature);
+        const nextChar = TEXT_VOCAB[nextIdx] ?? ' ';
+        generated += nextChar;
+      }
+
+      const padCount = Math.max(0, TEXT_WINDOW_SIZE - cleanSeed.length);
+      const fullText = generated.slice(padCount);
+      return {
+        seedUsed: cleanSeed,
+        completion: fullText.slice(cleanSeed.length),
+        fullText,
+        lastProbs,
+      };
     }
 
     function weightColor(w, maxAbs) {
@@ -329,6 +445,36 @@
       const [selectedNeuron, setSelectedNeuron] = useState(0);
       const [threshold, setThreshold] = useState(0);
       const [hoveredWeight, setHoveredWeight] = useState(null);
+      const [seedText, setSeedText] = useState('the ');
+      const [genSteps, setGenSteps] = useState(80);
+      const [temperature, setTemperature] = useState(0.7);
+      const [genResult, setGenResult] = useState(null);
+
+      const isTextModel = useMemo(() => {
+        if (!model || model.length === 0) return false;
+        const inputDim = model[0]?.neurons?.[0]?.weights?.length || 0;
+        const outputDim = model[model.length - 1]?.neurons?.length || 0;
+        return inputDim === TEXT_WINDOW_SIZE * TEXT_VOCAB.length && outputDim === TEXT_VOCAB.length;
+      }, [model]);
+
+      const nextCharPreview = useMemo(() => {
+        if (!isTextModel || !model) return [];
+        const cleanSeed = String(seedText || '').toLowerCase();
+        const padded = cleanSeed.length < TEXT_WINDOW_SIZE
+          ? cleanSeed.padStart(TEXT_WINDOW_SIZE, ' ')
+          : cleanSeed.slice(-TEXT_WINDOW_SIZE);
+        const probs = forwardPassTextModel(model, encodeWindowOneHot(padded));
+        return probs
+          .map((p, idx) => ({ ch: TEXT_VOCAB[idx], p }))
+          .sort((a, b) => b.p - a.p)
+          .slice(0, 6);
+      }, [isTextModel, model, seedText]);
+
+      const runGeneration = (targetModel = model, customSeed = seedText) => {
+        if (!targetModel) return;
+        const res = generateSentence(targetModel, customSeed, genSteps, temperature);
+        setGenResult(res);
+      };
 
       const handleApplyJson = (raw) => {
         try {
@@ -339,6 +485,13 @@
           setHoveredWeight(null);
           setErrorMsg('');
           setOpen(false);
+          const inputDim = parsed[0]?.neurons?.[0]?.weights?.length || 0;
+          const outputDim = parsed[parsed.length - 1]?.neurons?.length || 0;
+          if (inputDim === TEXT_WINDOW_SIZE * TEXT_VOCAB.length && outputDim === TEXT_VOCAB.length) {
+            setGenResult(generateSentence(parsed, seedText, genSteps, temperature));
+          } else {
+            setGenResult(null);
+          }
         } catch (err) {
           setErrorMsg(err.message || 'Invalid JSON format.');
         }
@@ -471,6 +624,124 @@
                   upload
                 </Dialog.Trigger>
               </div>
+
+              {model && isTextModel && (
+                <div className="bg-surface-900 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-white font-mono">
+                        Sentence Completion
+                      </h2>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Vocab: <span className="font-mono text-slate-300">[a-z, space, .]</span> · Window: <span className="font-mono text-cyan-300">{TEXT_WINDOW_SIZE} chars</span>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {['the ', 'a ', 'she ', 'i ', 'once ', 'it was '].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setSeedText(preset);
+                            runGeneration(model, preset);
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-surface-950 hover:bg-surface-800 border border-slate-700 text-xs font-mono text-slate-300 cursor-pointer transition"
+                        >
+                          &ldquo;{preset}&rdquo;
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+                    <div className="lg:col-span-5 flex flex-col gap-1.5">
+                      <label className="text-xs font-mono text-slate-400">Seed text</label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={seedText}
+                          onChange={(e) => setSeedText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') runGeneration(model, seedText);
+                          }}
+                          placeholder="Type a sentence start (e.g. the )"
+                          className="flex-1 rounded-lg border border-slate-700 bg-surface-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-cyan-400 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => runGeneration(model, seedText)}
+                          className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs font-mono cursor-pointer transition whitespace-nowrap"
+                        >
+                          Complete
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="lg:col-span-3 flex flex-col gap-1.5">
+                      <div className="flex justify-between text-xs font-mono text-slate-400">
+                        <span>Length</span>
+                        <span className="text-cyan-300">{genSteps} chars</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="10"
+                        max="200"
+                        step="5"
+                        value={genSteps}
+                        onChange={(e) => setGenSteps(Number(e.target.value))}
+                        className="w-full cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="lg:col-span-4 flex flex-col gap-1.5">
+                      <div className="flex justify-between text-xs font-mono text-slate-400">
+                        <span>Temperature {temperature === 0 ? '(greedy)' : ''}</span>
+                        <span className="text-cyan-300">{temperature.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1.5"
+                        step="0.05"
+                        value={temperature}
+                        onChange={(e) => setTemperature(Number(e.target.value))}
+                        className="w-full cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  {genResult && (
+                    <div className="bg-surface-950 border border-slate-800 rounded-lg p-3.5 flex flex-col gap-3">
+                      <div className="font-mono text-sm leading-relaxed break-words">
+                        <span className="text-cyan-300 font-semibold">{genResult.seedUsed}</span>
+                        <span className="text-slate-100">{genResult.completion}</span>
+                      </div>
+                      {nextCharPreview.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-xs font-mono">
+                          <span className="text-slate-500">Next char from seed:</span>
+                          {nextCharPreview.map(({ ch, p }) => (
+                            <span
+                              key={ch}
+                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-900 border border-slate-800 text-slate-300"
+                            >
+                              <span className="text-cyan-300 font-semibold">
+                                {ch === ' ' ? '␣' : ch}
+                              </span>
+                              <span className="text-slate-400">{(p * 100).toFixed(1)}%</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {model && !isTextModel && (
+                <div className="bg-surface-900 border border-slate-800 rounded-xl px-4 py-3 text-xs font-mono text-slate-400">
+                  Sentence completion requires a text model with 336 inputs (12 &times; 28) and 28 outputs. Loaded model has {model[0]?.neurons?.[0]?.weights?.length || 0} inputs and {model[model.length - 1]?.neurons?.length || 0} outputs.
+                </div>
+              )}
 
               {model && activeLayer && activeNeuron && neuronStats && (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
