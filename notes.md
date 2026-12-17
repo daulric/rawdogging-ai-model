@@ -1,0 +1,1 @@
+we need to make a Convolutional and Pooling layers which processes the data into width, height and color. what it does is it just glides over the images, picking up 3x3 grid which is color, width and height and it feeds it into the neural network.

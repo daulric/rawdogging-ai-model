@@ -132,6 +132,359 @@
       });
     }
 
+    async function parseWeightsFileStreaming(file, onProgress) {
+      const layers = [];
+      const stack = [{ type: 'root', phase: 'value' }];
+
+      let inString = false;
+      let strEscape = false;
+      let strBuf = '';
+      let inNumber = false;
+      let numBuf = '';
+      let inLiteral = false;
+      let litBuf = '';
+
+      const isWs = (c) => c === 32 || c === 10 || c === 13 || c === 9;
+      const isNumBody = (c) =>
+        (c >= 48 && c <= 57) || c === 46 || c === 45 || c === 43 || c === 101 || c === 69;
+
+      const getCurrentLayer = () => {
+        for (let i = stack.length - 1; i >= 0; i--) {
+          if (stack[i].type === 'layer') return stack[i].obj;
+        }
+        return null;
+      };
+
+      const pushValue = (val) => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error('Unexpected trailing JSON value.');
+        if (top.type === 'root') {
+          if (top.phase !== 'value') throw new Error('Unexpected value at root.');
+          top.phase = 'done';
+          return;
+        }
+        if (top.type === 'weights') {
+          if (top.phase !== 'value_or_end') throw new Error("Expected ',' or ']' in weights.");
+          if (typeof val !== 'number' || Number.isNaN(val)) {
+            throw new Error('Weight value must be a valid number.');
+          }
+          if (top.len === top.buf.length) {
+            const next = new Float32Array(top.buf.length * 2);
+            next.set(top.buf);
+            top.buf = next;
+          }
+          top.buf[top.len++] = val;
+          top.phase = 'comma_or_end';
+          return;
+        }
+        if (top.type === 'layer') {
+          if (top.phase !== 'value') throw new Error('Unexpected value in layer object.');
+          if (top.key === 'layer_index' || top.key === 'layerIndex') {
+            top.obj.layerIndex = val;
+          }
+          top.phase = 'comma_or_end';
+          return;
+        }
+        if (top.type === 'neuron') {
+          if (top.phase !== 'value') throw new Error('Unexpected value in neuron object.');
+          if (top.key === 'bias') {
+            top.obj.bias = typeof val === 'number' ? val : 0;
+          }
+          top.phase = 'comma_or_end';
+          return;
+        }
+        if (top.type === 'skip_arr') {
+          if (top.phase !== 'value_or_end') throw new Error('Unexpected value in array.');
+          top.phase = 'comma_or_end';
+          return;
+        }
+        if (top.type === 'skip_obj') {
+          if (top.phase !== 'value') throw new Error('Unexpected value in object.');
+          top.phase = 'comma_or_end';
+          return;
+        }
+        throw new Error('Unexpected value in JSON.');
+      };
+
+      const openObject = () => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error("Unexpected '{'.");
+        if (top.type === 'layers' && top.phase === 'value_or_end') {
+          stack.push({
+            type: 'layer',
+            phase: 'key_or_end',
+            key: '',
+            obj: { layerIndex: layers.length, neurons: [] },
+          });
+        } else if (top.type === 'neurons' && top.phase === 'value_or_end') {
+          stack.push({
+            type: 'neuron',
+            phase: 'key_or_end',
+            key: '',
+            obj: { weights: null, bias: 0 },
+          });
+        } else if (
+          (top.type === 'skip_arr' && top.phase === 'value_or_end') ||
+          ((top.type === 'layer' || top.type === 'neuron' || top.type === 'skip_obj') &&
+            top.phase === 'value')
+        ) {
+          stack.push({ type: 'skip_obj', phase: 'key_or_end', key: '' });
+        } else {
+          throw new Error("Unexpected '{' in JSON.");
+        }
+      };
+
+      const openArray = () => {
+        const top = stack[stack.length - 1];
+        if (!top) throw new Error("Unexpected '['.");
+        if (top.type === 'root' && top.phase === 'value') {
+          stack.push({ type: 'layers', phase: 'value_or_end' });
+        } else if (top.type === 'layer' && top.phase === 'value' && top.key === 'neurons') {
+          stack.push({ type: 'neurons', phase: 'value_or_end', arr: top.obj.neurons });
+        } else if (top.type === 'neuron' && top.phase === 'value' && top.key === 'weights') {
+          const curLayer = getCurrentLayer();
+          const expectedLen = curLayer?.neurons?.[0]?.weights?.length || 1024;
+          stack.push({
+            type: 'weights',
+            phase: 'value_or_end',
+            buf: new Float32Array(expectedLen),
+            len: 0,
+            neuron: top.obj,
+          });
+        } else if (
+          (top.type === 'skip_arr' && top.phase === 'value_or_end') ||
+          ((top.type === 'layer' || top.type === 'neuron' || top.type === 'skip_obj') &&
+            top.phase === 'value')
+        ) {
+          stack.push({ type: 'skip_arr', phase: 'value_or_end' });
+        } else {
+          throw new Error("Unexpected '[' in JSON.");
+        }
+      };
+
+      const closeFrame = (expectedKind) => {
+        const frame = stack.pop();
+        if (!frame) throw new Error('Unexpected closing bracket.');
+        const isObj =
+          frame.type === 'layer' || frame.type === 'neuron' || frame.type === 'skip_obj';
+        const isArr =
+          frame.type === 'layers' ||
+          frame.type === 'neurons' ||
+          frame.type === 'weights' ||
+          frame.type === 'skip_arr';
+
+        if (expectedKind === '}' && !isObj) throw new Error("Unexpected '}'.");
+        if (expectedKind === ']' && !isArr) throw new Error("Unexpected ']'.");
+        if (isObj && frame.phase !== 'key_or_end' && frame.phase !== 'comma_or_end') {
+          throw new Error("Unexpected '}' in object.");
+        }
+        if (isArr && frame.phase !== 'value_or_end' && frame.phase !== 'comma_or_end') {
+          throw new Error("Unexpected ']' in array.");
+        }
+
+        if (frame.type === 'weights') {
+          frame.neuron.weights =
+            frame.len === frame.buf.length ? frame.buf : frame.buf.slice(0, frame.len);
+        } else if (frame.type === 'neuron') {
+          const curLayer = getCurrentLayer();
+          if (!curLayer) throw new Error('Neuron outside layer.');
+          curLayer.neurons.push(frame.obj);
+        } else if (frame.type === 'layer') {
+          layers.push(frame.obj);
+        }
+
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          parent.phase = parent.type === 'root' ? 'done' : 'comma_or_end';
+        }
+      };
+
+      const finishNumber = () => {
+        const num = Number(numBuf);
+        numBuf = '';
+        inNumber = false;
+        if (Number.isNaN(num)) throw new Error('Invalid number in JSON.');
+        pushValue(num);
+      };
+
+      const finishLiteral = () => {
+        const lit = litBuf;
+        litBuf = '';
+        inLiteral = false;
+        if (lit === 'true') pushValue(true);
+        else if (lit === 'false') pushValue(false);
+        else if (lit === 'null') pushValue(null);
+        else throw new Error(`Unexpected token '${lit}' in JSON.`);
+      };
+
+      const finishString = (str) => {
+        const top = stack[stack.length - 1];
+        if (
+          top &&
+          (top.type === 'layer' || top.type === 'neuron' || top.type === 'skip_obj') &&
+          top.phase === 'key_or_end'
+        ) {
+          top.key = str;
+          top.phase = 'colon';
+        } else {
+          pushValue(str);
+        }
+      };
+
+      const processChunk = (str) => {
+        let i = 0;
+        const n = str.length;
+        while (i < n) {
+          if (inString) {
+            if (strEscape) {
+              const esc = str[i++];
+              strEscape = false;
+              if (esc === 'n') strBuf += '\n';
+              else if (esc === 'r') strBuf += '\r';
+              else if (esc === 't') strBuf += '\t';
+              else strBuf += esc;
+              continue;
+            }
+            const start = i;
+            while (i < n) {
+              const c = str.charCodeAt(i);
+              if (c === 34 || c === 92) break;
+              i++;
+            }
+            if (i > start) strBuf += str.slice(start, i);
+            if (i >= n) break;
+            const c = str.charCodeAt(i++);
+            if (c === 92) {
+              strEscape = true;
+            } else {
+              inString = false;
+              const finished = strBuf;
+              strBuf = '';
+              finishString(finished);
+            }
+            continue;
+          }
+
+          if (inNumber) {
+            const start = i;
+            while (i < n && isNumBody(str.charCodeAt(i))) i++;
+            if (i > start) numBuf += str.slice(start, i);
+            if (i >= n) break;
+            finishNumber();
+            continue;
+          }
+
+          if (inLiteral) {
+            const start = i;
+            while (i < n) {
+              const c = str.charCodeAt(i);
+              if (c < 97 || c > 122) break;
+              i++;
+            }
+            if (i > start) litBuf += str.slice(start, i);
+            if (i >= n) break;
+            finishLiteral();
+            continue;
+          }
+
+          while (i < n && isWs(str.charCodeAt(i))) i++;
+          if (i >= n) break;
+
+          const c = str.charCodeAt(i);
+          if (c === 123) {
+            i++;
+            openObject();
+          } else if (c === 125) {
+            i++;
+            closeFrame('}');
+          } else if (c === 91) {
+            i++;
+            openArray();
+          } else if (c === 93) {
+            i++;
+            closeFrame(']');
+          } else if (c === 58) {
+            i++;
+            const top = stack[stack.length - 1];
+            if (!top || top.phase !== 'colon') throw new Error("Unexpected ':' in JSON.");
+            top.phase = 'value';
+          } else if (c === 44) {
+            i++;
+            const top = stack[stack.length - 1];
+            if (!top || top.phase !== 'comma_or_end') throw new Error("Unexpected ',' in JSON.");
+            top.phase =
+              top.type === 'layer' || top.type === 'neuron' || top.type === 'skip_obj'
+                ? 'key_or_end'
+                : 'value_or_end';
+          } else if (c === 34) {
+            i++;
+            inString = true;
+            strEscape = false;
+            strBuf = '';
+          } else if (c === 45 || (c >= 48 && c <= 57)) {
+            inNumber = true;
+            const start = i++;
+            while (i < n && isNumBody(str.charCodeAt(i))) i++;
+            numBuf = str.slice(start, i);
+            if (i < n) finishNumber();
+          } else if (c === 116 || c === 102 || c === 110) {
+            inLiteral = true;
+            const start = i++;
+            while (i < n) {
+              const cc = str.charCodeAt(i);
+              if (cc < 97 || cc > 122) break;
+              i++;
+            }
+            litBuf = str.slice(start, i);
+            if (i < n) finishLiteral();
+          } else {
+            throw new Error(`Unexpected character '${str[i]}' in JSON.`);
+          }
+        }
+      };
+
+      const reader = file.stream().getReader();
+      const decoder = new TextDecoder();
+      let bytesRead = 0;
+      let lastYieldBytes = 0;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        bytesRead += value.byteLength;
+        processChunk(decoder.decode(value, { stream: true }));
+        if (bytesRead - lastYieldBytes >= 8 * 1024 * 1024) {
+          lastYieldBytes = bytesRead;
+          if (onProgress) onProgress(bytesRead, file.size);
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const tail = decoder.decode();
+      if (tail) processChunk(tail);
+      if (inNumber) finishNumber();
+      if (inLiteral) finishLiteral();
+      if (inString || stack.length !== 1 || stack[0].phase !== 'done') {
+        throw new Error('Unexpected end of JSON input');
+      }
+
+      if (layers.length === 0) {
+        throw new Error('JSON must be a non-empty array of layer objects.');
+      }
+      layers.forEach((layer, lIdx) => {
+        if (!layer || !Array.isArray(layer.neurons) || layer.neurons.length === 0) {
+          throw new Error(`Layer ${lIdx} is missing a non-empty "neurons" array.`);
+        }
+        layer.neurons.forEach((neuron, nIdx) => {
+          if (!neuron || !neuron.weights || neuron.weights.length === 0) {
+            throw new Error(`Layer ${lIdx}, Neuron ${nIdx} is missing a non-empty "weights" array.`);
+          }
+        });
+      });
+
+      return layers;
+    }
+
     function encodeWindowOneHot(windowStr) {
       const vec = new Array(TEXT_WINDOW_SIZE * TEXT_VOCAB.length).fill(0);
       for (let i = 0; i < windowStr.length; i++) {
@@ -439,6 +792,7 @@
     function App() {
       const [open, setOpen] = useState(false);
       const [jsonText, setJsonText] = useState('');
+      const [loadStatus, setLoadStatus] = useState('');
       const [errorMsg, setErrorMsg] = useState('');
       const [model, setModel] = useState(null);
       const [selectedLayer, setSelectedLayer] = useState(0);
@@ -476,38 +830,69 @@
         setGenResult(res);
       };
 
+      const applyParsedModel = (parsed) => {
+        setModel(parsed);
+        setSelectedLayer(0);
+        setSelectedNeuron(0);
+        setHoveredWeight(null);
+        setErrorMsg('');
+        setLoadStatus('');
+        setOpen(false);
+        const inputDim = parsed[0]?.neurons?.[0]?.weights?.length || 0;
+        const outputDim = parsed[parsed.length - 1]?.neurons?.length || 0;
+        if (inputDim === TEXT_WINDOW_SIZE * TEXT_VOCAB.length && outputDim === TEXT_VOCAB.length) {
+          setGenResult(generateSentence(parsed, seedText, genSteps, temperature));
+        } else {
+          setGenResult(null);
+        }
+      };
+
       const handleApplyJson = (raw) => {
         try {
           const parsed = parseWeightsJson(raw);
-          setModel(parsed);
-          setSelectedLayer(0);
-          setSelectedNeuron(0);
-          setHoveredWeight(null);
-          setErrorMsg('');
-          setOpen(false);
-          const inputDim = parsed[0]?.neurons?.[0]?.weights?.length || 0;
-          const outputDim = parsed[parsed.length - 1]?.neurons?.length || 0;
-          if (inputDim === TEXT_WINDOW_SIZE * TEXT_VOCAB.length && outputDim === TEXT_VOCAB.length) {
-            setGenResult(generateSentence(parsed, seedText, genSteps, temperature));
-          } else {
-            setGenResult(null);
-          }
+          applyParsedModel(parsed);
         } catch (err) {
           setErrorMsg(err.message || 'Invalid JSON format.');
         }
       };
 
-      const handleFileChange = (e) => {
+      const handleFileChange = async (e) => {
         const file = e.target.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          const content = String(ev.target?.result || '');
-          setJsonText(content);
-          handleApplyJson(content);
-        };
-        reader.readAsText(file);
         e.target.value = '';
+        if (!file) return;
+
+        const totalMB = (file.size / (1024 * 1024)).toFixed(1);
+        setErrorMsg('');
+        setLoadStatus(`Parsing ${file.name} (0.0 / ${totalMB} MB)...`);
+
+        try {
+          const parsed = await parseWeightsFileStreaming(file, (loadedBytes, totalBytes) => {
+            const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+            const loadedMB = (loadedBytes / (1024 * 1024)).toFixed(1);
+            setLoadStatus(`Parsing ${file.name}... ${pct}% (${loadedMB} / ${totalMB} MB)`);
+          });
+          if (file.size <= 2 * 1024 * 1024) {
+            setJsonText(await file.text());
+          } else {
+            setJsonText('');
+          }
+          applyParsedModel(parsed);
+        } catch (err) {
+          if (file.size <= 10 * 1024 * 1024) {
+            try {
+              const content = await file.text();
+              setJsonText(content);
+              applyParsedModel(parseWeightsJson(content));
+              return;
+            } catch (fallbackErr) {
+              setLoadStatus('');
+              setErrorMsg(fallbackErr.message || 'Invalid JSON format.');
+              return;
+            }
+          }
+          setLoadStatus('');
+          setErrorMsg(err.message || 'Invalid JSON format.');
+        }
       };
 
       const activeLayer = model?.[selectedLayer] || null;
@@ -825,15 +1210,23 @@
                         className="grid gap-[3px] max-h-[240px] overflow-y-auto"
                         style={{ gridTemplateColumns: `repeat(${neuronStats.cols}, minmax(0, 1fr))` }}
                       >
-                        {activeNeuron.weights.map((w, idx) => (
-                          <div
-                            key={idx}
-                            onMouseEnter={() => setHoveredWeight({ idx, w })}
-                            className="aspect-square rounded-[2px] border border-white/5 hover:border-white cursor-pointer"
-                            style={{ backgroundColor: weightColor(w, neuronStats.maxAbs) }}
-                          />
-                        ))}
+                        {Array.from({ length: Math.min(activeNeuron.weights.length, 400) }, (_, idx) => {
+                          const w = activeNeuron.weights[idx];
+                          return (
+                            <div
+                              key={idx}
+                              onMouseEnter={() => setHoveredWeight({ idx, w })}
+                              className="aspect-square rounded-[2px] border border-white/5 hover:border-white cursor-pointer"
+                              style={{ backgroundColor: weightColor(w, neuronStats.maxAbs) }}
+                            />
+                          );
+                        })}
                       </div>
+                      {activeNeuron.weights.length > 400 && (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          Showing first 400 of {activeNeuron.weights.length.toLocaleString()} weights
+                        </div>
+                      )}
                       <div className="text-xs font-mono text-cyan-300 border-t border-slate-800 pt-2">
                         {hoveredWeight
                           ? `w[${hoveredWeight.idx}] = ${hoveredWeight.w >= 0 ? '+' : ''}${hoveredWeight.w.toFixed(6)}`
@@ -843,23 +1236,27 @@
 
                     <div className="bg-surface-950 border border-slate-800 rounded-lg p-3 flex flex-col gap-1.5">
                       <div className="text-[10px] font-mono uppercase text-slate-400">
-                        Weights List (0..{Math.max(0, activeNeuron.weights.length - 1)})
+                        Weights List (0..{Math.max(0, activeNeuron.weights.length - 1)}
+                        {activeNeuron.weights.length > 400 ? `, showing first 400` : ''})
                       </div>
                       <div className="max-h-36 overflow-y-auto divide-y divide-slate-800/70 font-mono text-xs">
-                        {activeNeuron.weights.map((w, idx) => (
-                          <div
-                            key={idx}
-                            onMouseEnter={() => setHoveredWeight({ idx, w })}
-                            className={`flex items-center justify-between py-1 px-1.5 rounded ${
-                              hoveredWeight?.idx === idx ? 'bg-surface-800 text-cyan-300' : 'text-slate-300'
-                            }`}
-                          >
-                            <span className="text-slate-500">w[{idx}]</span>
-                            <span className={w >= 0 ? 'text-cyan-300' : 'text-rose-400'}>
-                              {w >= 0 ? '+' : ''}{w.toFixed(6)}
-                            </span>
-                          </div>
-                        ))}
+                        {Array.from({ length: Math.min(activeNeuron.weights.length, 400) }, (_, idx) => {
+                          const w = activeNeuron.weights[idx];
+                          return (
+                            <div
+                              key={idx}
+                              onMouseEnter={() => setHoveredWeight({ idx, w })}
+                              className={`flex items-center justify-between py-1 px-1.5 rounded ${
+                                hoveredWeight?.idx === idx ? 'bg-surface-800 text-cyan-300' : 'text-slate-300'
+                              }`}
+                            >
+                              <span className="text-slate-500">w[{idx}]</span>
+                              <span className={w >= 0 ? 'text-cyan-300' : 'text-rose-400'}>
+                                {w >= 0 ? '+' : ''}{w.toFixed(6)}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
@@ -892,6 +1289,12 @@
                   placeholder='[{"layerIndex":0,"neurons":[{"weights":[...],"bias":0}]}]'
                   className="w-full rounded-lg border border-slate-700 bg-surface-950 p-3 font-mono text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
                 />
+
+                {loadStatus && (
+                  <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-mono text-cyan-300">
+                    {loadStatus}
+                  </div>
+                )}
 
                 {errorMsg && (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs font-mono text-rose-300">
