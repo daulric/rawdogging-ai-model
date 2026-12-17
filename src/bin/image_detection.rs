@@ -220,7 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut layers = vec![layer_1, layer_2, final_layer];
 
     // 4. Stream batches into the model for training
-    let epochs = 500;
+    let epochs = 120;
     let learning_rate = 0.01;
     let log_every = 1;
     let total_batches = train_entries.len().div_ceil(BATCH_SIZE);
