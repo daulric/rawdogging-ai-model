@@ -8,6 +8,7 @@ use rand::seq::SliceRandom;
 
 use rawdogging_ai_model::aggregation::get_data_set::save_to_file;
 use rawdogging_ai_model::core::activation::{relu, softmax};
+use rawdogging_ai_model::core::gpu::GpuLayer0Trainer;
 use rawdogging_ai_model::core::layer::Layer;
 use rawdogging_ai_model::core::run::{
     export_model_weights, forward_pass_flat, train_minibatch_flat, FlatSample,
@@ -218,6 +219,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     final_layer.set_biases(bf)?;
 
     let mut layers = vec![layer_1, layer_2, final_layer];
+    let gpu_trainer = GpuLayer0Trainer::try_new(&layers[0], BATCH_SIZE);
+    if gpu_trainer.is_none() {
+        println!("No suitable GPU found; falling back to parallel CPU.");
+    }
 
     // 4. Stream batches into the model for training
     let epochs = 120;
@@ -247,7 +252,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
-            let stats = train_minibatch_flat(&mut layers, &batch_samples, learning_rate)?;
+            let stats = if let Some(gpu) = &gpu_trainer {
+                gpu.train_minibatch(&mut layers, &batch_samples, learning_rate)?
+            } else {
+                train_minibatch_flat(&mut layers, &batch_samples, learning_rate)?
+            };
             epoch_loss += stats.total_loss;
             epoch_samples += stats.sample_count;
 
@@ -275,6 +284,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 epoch_loss / epoch_samples as f64
             );
         }
+    }
+
+    if let Some(gpu) = &gpu_trainer {
+        gpu.sync_weights_to_layer(&mut layers[0]);
     }
 
     // 5. Stream evaluation on held-out test set and full dataset
