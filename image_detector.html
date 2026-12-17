@@ -183,13 +183,51 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+
+    .preview-main-wrap:active {
+      cursor: grabbing;
     }
 
     .preview-main {
       width: 100%;
       height: 100%;
-      object-fit: fill;
       display: block;
+    }
+
+    .adjust-bar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.45rem 0.75rem;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    .adjust-bar input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .adjust-reset {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 0.18rem 0.45rem;
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+
+    .adjust-reset:hover {
+      border-color: var(--text);
+      color: var(--text);
     }
 
     .preview-gray-box {
@@ -554,54 +592,163 @@
       return { cx, cy, r };
     }
 
-    function preprocessImage(file, existingPreviewUrl = null) {
+    function extractCroppedSample(imgEl, zoom, panX, panY) {
+      const natW = imgEl.naturalWidth || imgWidth;
+      const natH = imgEl.naturalHeight || imgHeight;
+      const cropW = natW / zoom;
+      const cropH = natH / zoom;
+      const maxShiftX = (natW - cropW) / 2;
+      const maxShiftY = (natH - cropH) / 2;
+      const sx = Math.min(natW - cropW, Math.max(0, maxShiftX * (1 + panX)));
+      const sy = Math.min(natH - cropH, Math.max(0, maxShiftY * (1 + panY)));
+
+      const canvas = document.createElement("canvas");
+      canvas.width = imgWidth;
+      canvas.height = imgHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(imgEl, sx, sy, cropW, cropH, 0, 0, imgWidth, imgHeight);
+
+      const imageData = ctx.getImageData(0, 0, imgWidth, imgHeight);
+      const pixels = imageData.data;
+      const inputVector = new Array(imgWidth * imgHeight);
+
+      for (let i = 0; i < inputVector.length; i++) {
+        const offset = i * 4;
+        const r = pixels[offset];
+        const g = pixels[offset + 1];
+        const b = pixels[offset + 2];
+        // Match `image::DynamicImage::to_luma8()` (Rec. 601 luma)
+        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        inputVector[i] = luma / 255.0;
+
+        const gray = Math.round(luma);
+        pixels[offset] = gray;
+        pixels[offset + 1] = gray;
+        pixels[offset + 2] = gray;
+        pixels[offset + 3] = 255;
+      }
+
+      ctx.putImageData(imageData, 0, 0);
+      const grayUrl = canvas.toDataURL();
+
+      return { inputVector, grayUrl, sx, sy, cropW, cropH };
+    }
+
+    function preprocessImage(file, existingItem = null) {
+      if (existingItem?.imgEl) {
+        const sample = extractCroppedSample(
+          existingItem.imgEl,
+          existingItem.zoom,
+          existingItem.panX,
+          existingItem.panY
+        );
+        return Promise.resolve({
+          ...existingItem,
+          ...sample,
+        });
+      }
+
       return new Promise((resolve, reject) => {
-        const url = existingPreviewUrl || URL.createObjectURL(file);
+        const url = URL.createObjectURL(file);
         const img = new Image();
         img.onload = () => {
-          const canvas = document.createElement("canvas");
-          canvas.width = imgWidth;
-          canvas.height = imgHeight;
-          const ctx = canvas.getContext("2d");
-          ctx.drawImage(img, 0, 0, imgWidth, imgHeight);
-
-          const imageData = ctx.getImageData(0, 0, imgWidth, imgHeight);
-          const pixels = imageData.data;
-          const inputVector = new Array(imgWidth * imgHeight);
-
-          for (let i = 0; i < inputVector.length; i++) {
-            const offset = i * 4;
-            const r = pixels[offset];
-            const g = pixels[offset + 1];
-            const b = pixels[offset + 2];
-            // Match `image::DynamicImage::to_luma8()` (Rec. 601 luma)
-            const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-            inputVector[i] = luma / 255.0;
-
-            const gray = Math.round(luma);
-            pixels[offset] = gray;
-            pixels[offset + 1] = gray;
-            pixels[offset + 2] = gray;
-            pixels[offset + 3] = 255;
-          }
-
-          ctx.putImageData(imageData, 0, 0);
-          const grayUrl = canvas.toDataURL();
-
+          const sample = extractCroppedSample(img, 1.0, 0, 0);
           resolve({
             file,
             name: file.name,
             previewUrl: url,
-            grayUrl,
-            inputVector,
+            imgEl: img,
+            zoom: 1.0,
+            panX: 0,
+            panY: 0,
+            ...sample,
           });
         };
         img.onerror = () => {
-          if (!existingPreviewUrl) URL.revokeObjectURL(url);
+          URL.revokeObjectURL(url);
           reject(new Error(`Could not decode image: ${file.name}`));
         };
         img.src = url;
       });
+    }
+
+    function updateCardView(card, item) {
+      const sample = extractCroppedSample(item.imgEl, item.zoom, item.panX, item.panY);
+      Object.assign(item, sample);
+
+      const mainCanvas = card.querySelector(".preview-main");
+      const mctx = mainCanvas.getContext("2d");
+      mctx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
+      mctx.drawImage(
+        item.imgEl,
+        item.sx,
+        item.sy,
+        item.cropW,
+        item.cropH,
+        0,
+        0,
+        mainCanvas.width,
+        mainCanvas.height
+      );
+
+      const grayImg = card.querySelector(".preview-gray");
+      grayImg.src = item.grayUrl;
+      card.querySelector(".gray-dim-label").textContent = `${imgWidth}×${imgHeight} input`;
+      card.querySelector(".zoom-val").textContent = `${item.zoom.toFixed(1)}×`;
+
+      const badge = card.querySelector(".badge");
+      const confEl = card.querySelector(".conf-val");
+      const catPctEl = card.querySelector(".cat-pct");
+      const dogPctEl = card.querySelector(".dog-pct");
+      const catBar = card.querySelector(".bar-fill.cat");
+      const dogBar = card.querySelector(".bar-fill.dog");
+      const overlayTargets = card.querySelectorAll(".circle-host");
+
+      if (loadedLayers) {
+        const { probs, zHistory } = forwardPassWithTrace(loadedLayers, item.inputVector);
+        const catPct = (probs[0] ?? 0) * 100;
+        const dogPct = (probs[1] ?? 0) * 100;
+        const bestIdx = probs[0] >= probs[1] ? 0 : 1;
+        const label = CLASS_NAMES[bestIdx];
+
+        badge.className = `badge ${label}`;
+        badge.textContent = label;
+        confEl.textContent = `${(probs[bestIdx] * 100).toFixed(1)}%`;
+        catPctEl.textContent = `${catPct.toFixed(1)}%`;
+        dogPctEl.textContent = `${dogPct.toFixed(1)}%`;
+        catBar.style.width = `${catPct.toFixed(1)}%`;
+        dogBar.style.width = `${dogPct.toFixed(1)}%`;
+
+        const { cx, cy, r } = computeFocusCircle(loadedLayers, item.inputVector, zHistory, bestIdx);
+        const strokeColor = bestIdx === 0 ? "#f59e0b" : "#34d399";
+        const svgMarkup = `
+          <svg class="circle-overlay" viewBox="0 0 ${imgWidth} ${imgHeight}" preserveAspectRatio="none">
+            <circle
+              cx="${cx.toFixed(2)}"
+              cy="${cy.toFixed(2)}"
+              r="${r.toFixed(2)}"
+              fill="rgba(255, 255, 255, 0.08)"
+              stroke="${strokeColor}"
+              stroke-width="2.5"
+              vector-effect="non-scaling-stroke"
+            />
+          </svg>
+        `;
+        overlayTargets.forEach((host) => {
+          host.innerHTML = svgMarkup;
+        });
+      } else {
+        badge.className = "badge pending";
+        badge.textContent = "Waiting for weights";
+        confEl.textContent = "—";
+        catPctEl.textContent = "0.0%";
+        dogPctEl.textContent = "0.0%";
+        catBar.style.width = "0%";
+        dogBar.style.width = "0%";
+        overlayTargets.forEach((host) => {
+          host.innerHTML = "";
+        });
+      }
     }
 
     function renderResults() {
@@ -620,69 +767,101 @@
         const card = document.createElement("div");
         card.className = "result-card";
 
-        let badgeClass = "pending";
-        let labelText = "Waiting for weights";
-        let confidenceText = "—";
-        let catPct = 0;
-        let dogPct = 0;
-        let circleSvg = "";
-
-        if (loadedLayers) {
-          const { probs, zHistory } = forwardPassWithTrace(loadedLayers, item.inputVector);
-          catPct = (probs[0] ?? 0) * 100;
-          dogPct = (probs[1] ?? 0) * 100;
-          const bestIdx = probs[0] >= probs[1] ? 0 : 1;
-          badgeClass = CLASS_NAMES[bestIdx];
-          labelText = CLASS_NAMES[bestIdx];
-          confidenceText = `${(probs[bestIdx] * 100).toFixed(1)}%`;
-
-          const { cx, cy, r } = computeFocusCircle(loadedLayers, item.inputVector, zHistory, bestIdx);
-          const strokeColor = bestIdx === 0 ? "#f59e0b" : "#34d399";
-          circleSvg = `
-            <svg class="circle-overlay" viewBox="0 0 ${imgWidth} ${imgHeight}" preserveAspectRatio="none">
-              <circle
-                cx="${cx.toFixed(2)}"
-                cy="${cy.toFixed(2)}"
-                r="${r.toFixed(2)}"
-                fill="rgba(255, 255, 255, 0.08)"
-                stroke="${strokeColor}"
-                stroke-width="2.5"
-                vector-effect="non-scaling-stroke"
-              />
-            </svg>
-          `;
-        }
-
         card.innerHTML = `
           <div class="preview-row">
-            <div class="preview-main-wrap">
-              <img class="preview-main" src="${item.previewUrl}" alt="${item.name}" />
-              ${circleSvg}
+            <div class="preview-main-wrap" title="Drag to pan, scroll or use slider to zoom">
+              <canvas class="preview-main" width="320" height="240"></canvas>
+              <div class="circle-host"></div>
             </div>
             <div class="preview-gray-wrap">
               <div class="preview-gray-box">
-                <img class="preview-gray" src="${item.grayUrl}" alt="${imgWidth}x${imgHeight} grayscale" />
-                ${circleSvg}
+                <img class="preview-gray" alt="${imgWidth}x${imgHeight} grayscale" />
+                <div class="circle-host"></div>
               </div>
-              <span>${imgWidth}×${imgHeight} input</span>
+              <span class="gray-dim-label">${imgWidth}×${imgHeight} input</span>
             </div>
           </div>
+          <div class="adjust-bar">
+            <span>Zoom</span>
+            <input type="range" class="zoom-slider" min="1" max="4" step="0.05" value="${item.zoom}" />
+            <span class="zoom-val">${item.zoom.toFixed(1)}×</span>
+            <button type="button" class="adjust-reset">Reset</button>
+          </div>
           <div class="result-body">
-            <div class="filename" title="${item.name}">${item.name}</div>
+            <div class="filename"></div>
             <div class="prediction">
-              <span class="badge ${badgeClass}">${labelText}</span>
-              <span>${confidenceText}</span>
+              <span class="badge pending">Waiting for weights</span>
+              <span class="conf-val">—</span>
             </div>
             <div class="prob-row">
-              <div class="prob-label"><span>Cat</span><span>${catPct.toFixed(1)}%</span></div>
-              <div class="bar-bg"><div class="bar-fill cat" style="width: ${catPct.toFixed(1)}%"></div></div>
+              <div class="prob-label"><span>Cat</span><span class="cat-pct">0.0%</span></div>
+              <div class="bar-bg"><div class="bar-fill cat" style="width: 0%"></div></div>
             </div>
             <div class="prob-row">
-              <div class="prob-label"><span>Dog</span><span>${dogPct.toFixed(1)}%</span></div>
-              <div class="bar-bg"><div class="bar-fill dog" style="width: ${dogPct.toFixed(1)}%"></div></div>
+              <div class="prob-label"><span>Dog</span><span class="dog-pct">0.0%</span></div>
+              <div class="bar-bg"><div class="bar-fill dog" style="width: 0%"></div></div>
             </div>
           </div>
         `;
+
+        const filenameEl = card.querySelector(".filename");
+        filenameEl.textContent = item.name;
+        filenameEl.title = item.name;
+
+        const mainWrap = card.querySelector(".preview-main-wrap");
+        const zoomSlider = card.querySelector(".zoom-slider");
+        const resetBtn = card.querySelector(".adjust-reset");
+
+        let dragging = false;
+        let lastX = 0;
+        let lastY = 0;
+
+        mainWrap.addEventListener("pointerdown", (e) => {
+          dragging = true;
+          lastX = e.clientX;
+          lastY = e.clientY;
+          mainWrap.setPointerCapture(e.pointerId);
+        });
+
+        mainWrap.addEventListener("pointermove", (e) => {
+          if (!dragging || item.zoom <= 1.0) return;
+          const dx = e.clientX - lastX;
+          const dy = e.clientY - lastY;
+          lastX = e.clientX;
+          lastY = e.clientY;
+
+          const rect = mainWrap.getBoundingClientRect();
+          const sensitivity = 2.0 / Math.max(0.25, item.zoom - 1.0);
+          item.panX = Math.max(-1, Math.min(1, item.panX - (dx / rect.width) * sensitivity));
+          item.panY = Math.max(-1, Math.min(1, item.panY - (dy / rect.height) * sensitivity));
+          updateCardView(card, item);
+        });
+
+        mainWrap.addEventListener("pointerup", () => { dragging = false; });
+        mainWrap.addEventListener("pointercancel", () => { dragging = false; });
+
+        mainWrap.addEventListener("wheel", (e) => {
+          e.preventDefault();
+          const nextZoom = Math.max(1, Math.min(4, item.zoom - e.deltaY * 0.002));
+          item.zoom = nextZoom;
+          zoomSlider.value = nextZoom.toFixed(2);
+          updateCardView(card, item);
+        }, { passive: false });
+
+        zoomSlider.addEventListener("input", () => {
+          item.zoom = parseFloat(zoomSlider.value);
+          updateCardView(card, item);
+        });
+
+        resetBtn.addEventListener("click", () => {
+          item.zoom = 1.0;
+          item.panX = 0;
+          item.panY = 0;
+          zoomSlider.value = "1";
+          updateCardView(card, item);
+        });
+
+        updateCardView(card, item);
         resultsContainer.appendChild(card);
       }
     }
@@ -699,7 +878,7 @@
 
         if (uploadedImages.length > 0) {
           uploadedImages = await Promise.all(
-            uploadedImages.map((item) => preprocessImage(item.file, item.previewUrl))
+            uploadedImages.map((item) => preprocessImage(item.file, item))
           );
         }
 
@@ -723,7 +902,7 @@
 
     setupDropzone(imagesDropzone, imagesInput, async (files) => {
       try {
-        const processed = await Promise.all([...files].map(preprocessImage));
+        const processed = await Promise.all([...files].map((f) => preprocessImage(f)));
         uploadedImages = [...uploadedImages, ...processed];
         imagesStatus.className = "status ok";
         imagesStatus.textContent = `${uploadedImages.length} image(s) ready.`;

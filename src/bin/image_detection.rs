@@ -168,7 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut layers,
         &train_set,
         TrainOptions {
-            epochs: 120,
+            epochs: 500,
             learning_rate: 0.01,
             log_every: Some(1),
         },
