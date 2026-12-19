@@ -1051,3 +1051,47 @@ pub fn export_cnn_weights(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [L
         dense_layers: export_model_weights(dense_layers),
     }
 }
+
+pub fn count_cnn_parameters(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer]) -> Parameters {
+    let mut total_weights = 0;
+    let mut total_biases = 0;
+    let mut per_layer: Vec<LayerParams> = Vec::new();
+
+    for (index, conv) in conv_layers.iter().enumerate() {
+        let neurons = conv.filters.len();
+        let inputs = conv
+            .filters
+            .first()
+            .and_then(|f| f.weights.first())
+            .map_or(0, |row| row.len());
+        let weights = neurons * inputs;
+        let biases = neurons;
+
+        total_weights += weights;
+        total_biases += biases;
+
+        per_layer.push(LayerParams {
+            layer: index + 1,
+            inputs,
+            neurons,
+            params: weights + biases,
+        });
+    }
+
+    let offset = conv_layers.len();
+    let dense_params = count_parameters(dense_layers);
+    total_weights += dense_params.total_weights;
+    total_biases += dense_params.total_biases;
+
+    for mut lp in dense_params.per_layer {
+        lp.layer += offset;
+        per_layer.push(lp);
+    }
+
+    return Parameters { 
+        total_params: total_weights + total_biases, 
+        total_weights, 
+        total_biases, 
+        per_layer 
+    }
+}
