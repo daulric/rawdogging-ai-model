@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::{ptr};
-use crate::core::activation::{ relu, relu_derivative, sigmoid, sigmoid_derivative };
+use crate::core::activation::{ relu, sigmoid };
 use crate::core::matrix::Matrix;
 use crate::core::neuron::{ ActivationFn, Neuron };
 
@@ -64,7 +64,7 @@ impl Conv2DLayer {
         let in_w = inputs[0][0].len();
 
         let padded_h = in_h + 2 * self.padding;
-        let padded_w = in_w + 8 * self.padding;
+        let padded_w = in_w + 2 * self.padding;
 
         let mut padded = vec![vec![vec![0.0; padded_w]; padded_h]; self.in_channels];
 
@@ -152,8 +152,8 @@ impl Conv2DLayer {
         let in_h = input[0].len();
         let in_w = input[0][0].len();
 
-        let padded_w = padded[0].len();
-        let padded_h = padded[0][0].len();
+        let padded_h = padded[0].len();
+        let padded_w = padded[0][0].len();
 
         let num_filters = self.filters.len();
         let out_h = self.last_zs[0].len();
@@ -164,7 +164,7 @@ impl Conv2DLayer {
                 ch.len() != out_h || ch.iter().any(|row| row.len() != out_w)
             })
         {
-            return Err("Output Dimensions should match num_filters, out_h, out_h from the last activation");
+            return Err("Output Dimensions should match num_filters, out_h, out_w from the last activation");
         }
 
         let is_relu = ptr::fn_addr_eq(self.activation_fn, relu as ActivationFn);
@@ -225,8 +225,8 @@ impl Conv2DLayer {
             }
         }
 
-        //remving padding to match the original input shape;
-        let mut d_input = vec![vec![vec![0.0; in_h]; in_h]; self.in_channels];
+        //removing padding to match the original input shape;
+        let mut d_input = vec![vec![vec![0.0; in_w]; in_h]; self.in_channels];
 
         for c in 0..self.in_channels {
             for y in 0..in_h {
