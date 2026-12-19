@@ -5,6 +5,7 @@ use rand::Rng;
 use crate::core::matrix::Matrix;
 use crate::core::layer::{ Layer};
 use crate::core::activation::{ relu, sigmoid, softmax };
+use crate::core::layers::conv2d_layer::{ Conv2DLayer, Tensor3D };
 
 pub const VOCAB: &str = "abcdefghijklmnopqrstuvwxyz .";
 pub const WINDOW_SIZE: usize = 12;
@@ -86,6 +87,28 @@ pub struct TestResult {
 pub struct SplitDataset {
     pub train_set: Vec<TrainingSample>,
     pub test_set: Vec<TrainingSample>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageSample {
+    pub input: Tensor3D,
+    pub target: Matrix,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SerializedConvLayer {
+    pub layer_index: usize,
+    pub in_channels: usize,
+    pub kernel_size: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub filters: Vec<LiteNeuron>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SerializedCnnModel {
+    pub conv_layers: Vec<SerializedConvLayer>,
+    pub dense_layers: Vec<SerializedLayer>,
 }
 
 fn shuffle_array<T: Clone>(items: &[T]) -> Vec<T> {
@@ -987,4 +1010,44 @@ pub fn build_text_samples(texts: &[&str], window_size: usize) -> Vec<TrainingSam
     }
 
     return samples;
+}
+
+pub fn forward_cnn(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], image: &Tensor3D) -> Result<Matrix, &'static str> {
+    let mut current_tensor = image.clone();
+
+    for conv in conv_layers.iter_mut() {
+        current_tensor = conv.activate(&current_tensor)?;
+    }
+
+    let mut current_vec = Conv2DLayer::flatten(&current_tensor);
+
+    for dense in dense_layers.iter_mut() {
+        current_vec = dense.activate(&current_vec);
+    }
+
+    return Ok(current_vec);
+}
+
+pub fn export_cnn_weights(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer]) -> SerializedCnnModel {
+    let serialized_conv = conv_layers.iter()
+        .enumerate()
+        .map(|(layer_index, conv)| SerializedConvLayer {
+            layer_index,
+            in_channels: conv.in_channels,
+            kernel_size: conv.kernel_size,
+            stride: conv.stride,
+            padding: conv.padding,
+            filters: conv.filters.iter()
+                .map(|filter| LiteNeuron {
+                    weights: filter.weights.iter().flatten().copied().collect(),
+                    bias: filter.bias,
+                })
+                .collect(),
+        })
+        .collect();
+    
+    return SerializedCnnModel { 
+        conv_layers: serialized_conv, 
+        dense_layers: export_model_weights(dense_layers),
+    }
 }
