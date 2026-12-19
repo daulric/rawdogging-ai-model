@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use std::ptr;
-use crate::core::activation::{ relu, sigmoid };
+use std::{ptr};
+use crate::core::activation::{ relu, relu_derivative, sigmoid, sigmoid_derivative };
 use crate::core::matrix::Matrix;
 use crate::core::neuron::{ ActivationFn, Neuron };
 
@@ -146,6 +146,98 @@ impl Conv2DLayer {
         return Ok(output);
     }
 
+    pub fn backward(&mut self, d_out: &Tensor3D, learning_rate: f64) -> Result<Tensor3D, &'static str> {
+        let input = self.last_input.as_ref().ok_or("you must activate before calling the backward function")?;
+        let padded = self.pad_input(input);
+        let in_h = input[0].len();
+        let in_w = input[0][0].len();
+
+        let padded_w = padded[0].len();
+        let padded_h = padded[0][0].len();
+
+        let num_filters = self.filters.len();
+        let out_h = self.last_zs[0].len();
+        let out_w = self.last_zs[0][0].len();
+
+        if d_out.len() != num_filters || 
+            d_out.iter().any(|ch| {
+                ch.len() != out_h || ch.iter().any(|row| row.len() != out_w)
+            })
+        {
+            return Err("Output Dimensions should match num_filters, out_h, out_h from the last activation");
+        }
+
+        let is_relu = ptr::fn_addr_eq(self.activation_fn, relu as ActivationFn);
+        let is_sigmoid = ptr::fn_addr_eq(self.activation_fn, sigmoid as ActivationFn);
+        let patch_size = self.in_channels * self.kernel_size * self.kernel_size;
+
+        let mut d_padded = vec![vec![vec![0.0; padded_w]; padded_h]; self.in_channels];
+
+        for f_idx in 0..num_filters {
+            let filter = &mut self.filters[f_idx];
+            let w_row = &mut filter.weights[0];
+            let mut d_weights = vec![0.0; patch_size];
+            let mut d_bias = 0.0;
+
+            for oy in 0..out_h {
+                for ox in 0..out_w {
+                    let err_val = d_out[f_idx][oy][ox];
+                    let z_val = self.last_zs[f_idx][oy][ox];
+                    let a_val = self.last_outputs[f_idx][oy][ox];
+
+                    let derivitive = if is_relu {
+                        if z_val > 0.0 { 1.0 } else { 0.0 }
+                    } else if is_sigmoid {
+                        a_val * (1.0 - a_val)
+                    } else { 1.0 };
+
+                    let delta = err_val * derivitive;
+
+                    if delta == 0.0 {
+                        continue;
+                    }
+
+                    d_bias += delta;
+
+                    let start_y = oy * self.stride;
+                    let start_x = ox * self.stride;
+                    let mut w_idx = 0;
+
+                    for c in 0..self.in_channels {
+                        for ky in 0..self.kernel_size {
+                            for kx in 0..self.kernel_size {
+                                let py = start_y + ky;
+                                let px = start_x + kx;
+
+                                d_padded[c][py][px] += w_row[w_idx] * delta;
+                                d_weights[w_idx] += delta * padded[c][py][px];
+                                w_idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            filter.bias -= learning_rate * d_bias;
+
+            for (weight, dw) in w_row.iter_mut().zip(d_weights.iter()) {
+                *weight -= learning_rate * dw;
+            }
+        }
+
+        //remving padding to match the original input shape;
+        let mut d_input = vec![vec![vec![0.0; in_h]; in_h]; self.in_channels];
+
+        for c in 0..self.in_channels {
+            for y in 0..in_h {
+                for x in 0..in_w {
+                    d_input[c][y][x] = d_padded[c][y + self.padding][x + self.padding];
+                }
+            }
+        }
+
+        return Ok(d_input);
+    }
     
 
 }

@@ -445,12 +445,7 @@ impl GpuLayer0Trainer {
     }
 
     /// Runs a mini-batch on GPU (Layer 0) + CPU (Layers 1..), returning batch stats.
-    pub fn train_minibatch(
-        &self,
-        layers: &mut [Layer],
-        batch: &[FlatSample],
-        learning_rate: f64,
-    ) -> Result<BatchTrainStats, String> {
+    pub fn train_minibatch(&self, layers: &mut [Layer], batch: &[FlatSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
         if !learning_rate.is_finite() || learning_rate > 1.0 {
             return Err("Learning Rate cant be these value; recommend to keep between 0.01 to 1".to_string());
         }
