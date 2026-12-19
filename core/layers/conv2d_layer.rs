@@ -93,7 +93,59 @@ impl Conv2DLayer {
         return patch;
     }
 
-    pub fn activate() {
+    pub fn activate(&mut self, inputs: &Tensor3D) -> Result<Tensor3D, &'static str> {
+        if inputs.len() != self.in_channels || inputs[0].is_empty() || inputs[0][0].is_empty() {
+            return Err("Inputs must has shape like input channels, height, width where the height and width is more than 0");
+        }
+
+        let in_h = inputs[0].len();
+        let in_w = inputs[0][0].len();
+
+        if inputs.iter().any(|ch| {
+            ch.len() != in_h || ch.iter().any(|row| row.len() != in_w) 
+        }) {
+            return Err("inputs channels must have matching height and width shapes that are not jagged");
+        }
+
+        self.last_input = Some(inputs.clone());
         
+        let padded = self.pad_input(inputs);
+        let padded_h = padded[0].len();
+        let padded_w = padded[0][0].len();
+
+        if padded_h < self.kernel_size || padded_w < self.kernel_size {
+            return Err("padded dimensions shouldnt be smaller than the kernel size");
+        }
+
+        let out_h = (padded_h - self.kernel_size) / self.stride + 1;
+        let out_w = (padded_w - self.kernel_size) / self.stride + 1;
+
+        let num_filters = self.filters.len();
+
+        let mut zs = vec![vec![vec![0.0; out_w]; out_h]; num_filters];
+        let mut output = vec![vec![vec![0.0; out_w]; out_h]; num_filters];
+
+        //gliding patch into the neuron;
+        for oy in 0..out_h {
+            for ox in 0..out_w {
+                let start_y = oy * self.stride;
+                let start_x = ox * self.stride;
+
+                let patch = self.extract_patch(&padded, start_y, start_x);
+
+                for (f_idx, filter) in self.filters.iter_mut().enumerate() {
+                    let activated = filter.activate(&patch);
+                    zs[f_idx][oy][ox] = filter.last_z[0][0];
+                    output[f_idx][oy][ox] = activated[0][0];
+                }
+            }
+        }
+
+        self.last_zs = zs;
+        self.last_outputs = output.clone();
+        return Ok(output);
     }
+
+    
+
 }
