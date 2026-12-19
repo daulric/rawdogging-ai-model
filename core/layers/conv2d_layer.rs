@@ -238,6 +238,31 @@ impl Conv2DLayer {
 
         return Ok(d_input);
     }
-    
 
+    pub fn flatten(feature_maps: &Tensor3D) -> Matrix {
+        return feature_maps
+            .iter()
+            .flat_map(|f| {
+                f.iter()
+                .flat_map(|row| row.iter().map(|&val| vec![val]))
+            })
+            .collect();
+    }
+
+    pub fn unflatten(flat_grad: &Matrix, channels: usize, height: usize, width: usize) -> Tensor3D {
+        let mut tensor = vec![vec![vec![0.0; width]; height]; channels];
+        let mut idx = 0;
+
+        for c in 0..channels {
+            for y in 0..height {
+                for x in 0..width {
+                    tensor[c][y][x] = flat_grad[idx][0];
+                    idx += 1;
+                }
+            }
+        }
+
+        return tensor;
+    }
+    
 }
