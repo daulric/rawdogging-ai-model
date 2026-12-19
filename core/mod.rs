@@ -4,3 +4,4 @@ pub mod neuron;
 pub mod layer;
 pub mod gpu;
 pub mod run;
+pub mod layers;
