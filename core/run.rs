@@ -1095,3 +1095,205 @@ pub fn count_cnn_parameters(conv_layers: &mut [Conv2DLayer], dense_layers: &mut 
         per_layer 
     }
 }
+
+pub fn train_cnn_sample(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], sample: &ImageSample, learning_rate: f64, use_softmax_ce: bool) -> Result<(f64, Matrix), String> {
+    if dense_layers.is_empty() {
+        return Err("Dense classifier layers cant be empty".to_string());
+    }
+
+    let mut current_tensor = sample.input.clone();
+
+    for conv in conv_layers.iter_mut() {
+        current_tensor = conv
+            .activate(&current_tensor)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let out_c = current_tensor.len();
+    let out_h = current_tensor[0].len();
+    let out_w = current_tensor[0][0].len();
+
+    let flat_input = Conv2DLayer::flatten(&current_tensor);
+    let num_dense = dense_layers.len();
+    let mut dense_outputs: Vec<Matrix> = Vec::with_capacity(num_dense);
+
+    for (layer_idx, layer) in dense_layers.iter_mut().enumerate() {
+        let prev_output = if layer_idx == 0 {
+            &flat_input
+        } else {
+            &dense_outputs[layer_idx - 1]
+        };
+
+        dense_outputs.push(layer.activate(prev_output));
+    }
+
+    let output = dense_outputs.last().expect("There are no activations");
+    let out_cols = output.first().map_or(0, |row| row.len());
+    let target_cols = sample.target.first().map_or(0, |row| row.len());
+
+    if output.len() != sample.target.len() || out_cols != target_cols {
+        return Err(format!(
+            "Output shape [{}, {}] does not match target shape [{}, {}].",
+            output.len(),
+            out_cols,
+            sample.target.len(),
+            target_cols
+        ));
+    }
+
+    let sample_loss = if use_softmax_ce {
+        -output
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, &val)| sample.target[i][j] * val.max(1e-12).ln())
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+    } else {
+        output
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(j, &val)| (val - sample.target[i][j]).powi(2))
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / output.len() as f64
+    };
+
+    let mut error: Matrix = output
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, &val)| val - sample.target[i][j])
+                .collect()
+        })
+        .collect();
+
+
+    for layer_index in (0..num_dense).rev() {
+        let layer = &mut dense_layers[layer_index];
+        let prev_activation = if layer_index == 0 {
+            &flat_input
+        } else {
+            &dense_outputs[layer_index - 1]
+        };
+
+        let deltas: Vec<f64> = layer
+            .neurons
+            .iter()
+            .enumerate()
+            .map(|(neuron_idx, neuron)| {
+                let err_val = error
+                    .get(neuron_idx)
+                    .and_then(|r| r.first())
+                    .copied()
+                    .unwrap_or(0.0);
+                let z_val = neuron
+                    .last_z
+                    .first()
+                    .and_then(|r| r.first())
+                    .copied()
+                    .unwrap_or(0.0);
+                let a_val = neuron
+                    .last_output
+                    .as_ref()
+                    .and_then(|m| m.first())
+                    .and_then(|r| r.first())
+                    .copied()
+                    .unwrap_or(0.0);
+
+                let is_softmax = ptr::fn_addr_eq(
+                    neuron.activation_fn,
+                    softmax as fn(&Matrix) -> Matrix,
+                );
+                let is_relu = ptr::fn_addr_eq(
+                    neuron.activation_fn,
+                    relu as fn(&Matrix) -> Matrix,
+                );
+                let is_sigmoid = ptr::fn_addr_eq(
+                    neuron.activation_fn,
+                    sigmoid as fn(&Matrix) -> Matrix,
+                );
+
+                let deriv = if is_softmax && layer_index == num_dense - 1 {
+                    1.0
+                } else if is_relu {
+                    if z_val > 0.0 { 1.0 } else { 0.0 }
+                } else if is_sigmoid {
+                    a_val * (1.0 - a_val)
+                } else {
+                    1.0
+                };
+
+                err_val * deriv
+            })
+            .collect();
+
+        // Always propagate error backward so dense Layer 0 passes gradients to Conv2d
+        let next_error: Matrix = (0..prev_activation.len())
+            .map(|prev_neuron_idx| {
+                let sum_for_prev: f64 = layer
+                    .neurons
+                    .iter()
+                    .enumerate()
+                    .map(|(neuron_idx, neuron)| {
+                        let w = neuron
+                            .weights
+                            .first()
+                            .and_then(|row| row.get(prev_neuron_idx))
+                            .copied()
+                            .unwrap_or(0.0);
+                        w * deltas[neuron_idx]
+                    })
+                    .sum();
+                vec![sum_for_prev]
+            })
+            .collect();
+
+        // Update dense weights and biases
+        for (neuron_index, neuron) in layer.neurons.iter_mut().enumerate() {
+            let delta = deltas[neuron_index];
+            if delta == 0.0 {
+                continue;
+            }
+
+            let scaled_delta = learning_rate * delta;
+            if let Some(weight_row) = neuron.weights.first_mut() {
+                for (weight, row) in weight_row.iter_mut().zip(prev_activation.iter()) {
+                    let input_val = row.first().copied().unwrap_or(0.0);
+                    *weight -= scaled_delta * input_val;
+                }
+            }
+
+            neuron.bias -= scaled_delta;
+        }
+
+        error = next_error;
+    }
+
+    // 5. Unflatten dense Layer 0 error and backpropagate through Conv2d layers
+    if !conv_layers.is_empty() {
+        let mut grad_tensor = Conv2DLayer::unflatten(&error, out_c, out_h, out_w);
+        for conv in conv_layers.iter_mut().rev() {
+            grad_tensor = conv
+                .backward(&grad_tensor, learning_rate)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let final_output = dense_outputs.pop().unwrap_or_else(|| vec![vec![0.0]]);
+    return Ok((
+        sample_loss, 
+        final_output
+    ))
+
+
+}
