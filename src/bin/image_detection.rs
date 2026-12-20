@@ -8,6 +8,7 @@ use rand::seq::SliceRandom;
 
 use rawdogging_ai_model::aggregation::get_data_set::save_to_file;
 use rawdogging_ai_model::core::activation::{relu, softmax};
+use rawdogging_ai_model::core::gpu::GpuCnnTrainer;
 use rawdogging_ai_model::core::layer::Layer;
 use rawdogging_ai_model::core::layers::conv2d_layer::{Conv2DLayer, Tensor3D};
 use rawdogging_ai_model::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
@@ -251,6 +252,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let params = count_cnn_parameters(&mut conv_layers, &mut dense_layers);
     println!("CNN parameters: {}", params.total_params);
 
+    let gpu_trainer = GpuCnnTrainer::try_new_pooled(
+        &conv_layers,
+        &pool_layers,
+        gap.is_some(),
+        IN_CHANNELS,
+        IMG_HEIGHT as usize,
+        IMG_WIDTH as usize,
+        BATCH_SIZE,
+    );
+    if gpu_trainer.is_none() {
+        println!("No suitable GPU found; falling back to CPU for Conv2D + pooling.");
+    }
+
     // 4. Stream batches into the model for training
     let epochs = 120;
     let learning_rate = 0.01;
@@ -279,14 +293,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
-            let stats = train_cnn_batch_pooled(
-                &mut conv_layers,
-                &mut pool_layers,
-                gap.as_mut(),
-                &mut dense_layers,
-                &batch_samples,
-                learning_rate,
-            )?;
+            let stats = if let Some(gpu) = &gpu_trainer {
+                gpu.train_minibatch(&mut dense_layers, &batch_samples, learning_rate)?
+            } else {
+                train_cnn_batch_pooled(
+                    &mut conv_layers,
+                    &mut pool_layers,
+                    gap.as_mut(),
+                    &mut dense_layers,
+                    &batch_samples,
+                    learning_rate,
+                )?
+            };
             epoch_loss += stats.total_loss;
             epoch_samples += stats.sample_count;
 
@@ -314,6 +332,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 epoch_loss / epoch_samples as f64
             );
         }
+    }
+
+    if let Some(gpu) = &gpu_trainer {
+        gpu.sync_weights_to_conv_layers(&mut conv_layers);
     }
 
     // 5. Stream evaluation on held-out test set and full dataset
