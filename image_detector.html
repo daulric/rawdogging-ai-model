@@ -127,6 +127,48 @@
       color: var(--error);
     }
 
+    .progress-wrap {
+      margin-top: 0.65rem;
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+    }
+
+    .progress-wrap[hidden] {
+      display: none;
+    }
+
+    .progress-bar-bg {
+      flex: 1;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 0.08s linear;
+    }
+
+    .cancel-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 0.2rem 0.55rem;
+      font-size: 0.75rem;
+      cursor: pointer;
+    }
+
+    .cancel-btn:hover {
+      border-color: var(--error);
+      color: var(--error);
+    }
+
     .results-header {
       display: flex;
       align-items: center;
@@ -379,11 +421,17 @@
           <span>or drag and drop here</span>
         </label>
         <div class="status" id="weightsStatus">No weights loaded yet.</div>
+        <div class="progress-wrap" id="weightsProgress" hidden>
+          <div class="progress-bar-bg">
+            <div class="progress-bar-fill" id="weightsProgressFill"></div>
+          </div>
+          <button type="button" class="cancel-btn" id="weightsCancelBtn">Cancel</button>
+        </div>
       </div>
 
       <div class="card">
         <h2>2. Upload Images</h2>
-        <p id="imagesHint">Images are resized to grayscale to match your loaded weights.</p>
+        <p id="imagesHint">Images are resized to match your loaded weights.</p>
         <label class="dropzone" id="imagesDropzone">
           <input type="file" id="imagesInput" accept="image/*" multiple />
           <strong>Choose image(s)</strong>
@@ -404,16 +452,20 @@
   </div>
 
   <script>
-    let imgWidth = 28;
-    let imgHeight = 28;
+    let imgWidth = 64;
+    let imgHeight = 64;
+    let inChannels = 1;
     const CLASS_NAMES = ["cat", "dog"];
 
-    let loadedLayers = null;
+    let loadedModel = null;
     let uploadedImages = [];
 
     const weightsInput = document.getElementById("weightsInput");
     const weightsDropzone = document.getElementById("weightsDropzone");
     const weightsStatus = document.getElementById("weightsStatus");
+    const weightsProgress = document.getElementById("weightsProgress");
+    const weightsProgressFill = document.getElementById("weightsProgressFill");
+    const weightsCancelBtn = document.getElementById("weightsCancelBtn");
 
     const imagesInput = document.getElementById("imagesInput");
     const imagesDropzone = document.getElementById("imagesDropzone");
@@ -444,15 +496,80 @@
       });
     }
 
-    function validateAndSortLayers(raw) {
-      if (!Array.isArray(raw) || raw.length === 0) {
-        throw new Error("Expected a non-empty JSON array of layers.");
+    function inferConvInputSide(convLayers, flatSize) {
+      const lastConv = convLayers[convLayers.length - 1];
+      const lastOutC = lastConv.filters.length;
+      if (lastOutC <= 0 || flatSize % lastOutC !== 0) {
+        throw new Error(
+          `Dense layer 0 expects ${flatSize} inputs, which is not divisible by the last conv layer's ${lastOutC} filters.`
+        );
       }
 
-      const layers = [...raw].sort((a, b) => (a.layer_index ?? 0) - (b.layer_index ?? 0));
-      for (const layer of layers) {
+      const spatialArea = flatSize / lastOutC;
+      const outSide = Math.round(Math.sqrt(spatialArea));
+      if (outSide <= 0 || outSide * outSide !== spatialArea) {
+        throw new Error(
+          `Flattened feature map (${lastOutC} filters, ${spatialArea} pixels/map) is not square.`
+        );
+      }
+
+      let side = outSide;
+      for (let i = convLayers.length - 1; i >= 0; i--) {
+        const { kernel_size: k, stride, padding } = convLayers[i];
+        side = side * stride - 1 - 2 * padding + k;
+      }
+
+      if (side <= 0) {
+        throw new Error("Could not infer a positive input image size from conv layers.");
+      }
+
+      // Verify forward shapes match flatSize exactly
+      let curC = convLayers[0].in_channels;
+      let curSide = side;
+      for (let i = 0; i < convLayers.length; i++) {
+        const { in_channels: ic, kernel_size: k, stride, padding, filters } = convLayers[i];
+        if (ic !== curC) {
+          throw new Error(`Conv layer ${i} expects ${ic} channels, got ${curC}.`);
+        }
+        const padded = curSide + 2 * padding;
+        if (padded < k) {
+          throw new Error(`Conv layer ${i} padded size (${padded}) is smaller than kernel (${k}).`);
+        }
+        curSide = Math.floor((padded - k) / stride) + 1;
+        curC = filters.length;
+      }
+
+      if (curC * curSide * curSide !== flatSize) {
+        throw new Error(
+          `Inferred ${side}×${side} input produces ${curC * curSide * curSide} flattened features, expected ${flatSize}.`
+        );
+      }
+
+      return side;
+    }
+
+    function validateAndSortModel(raw) {
+      let rawConv = [];
+      let rawDense = null;
+
+      if (Array.isArray(raw)) {
+        rawDense = raw;
+      } else if (raw && typeof raw === "object") {
+        rawConv = raw.conv_layers ?? raw.convLayers ?? [];
+        rawDense = raw.dense_layers ?? raw.denseLayers ?? null;
+      }
+
+      if (!Array.isArray(rawConv)) {
+        throw new Error("conv_layers must be a JSON array.");
+      }
+      if (!Array.isArray(rawDense) || rawDense.length === 0) {
+        throw new Error("Expected a non-empty JSON array of dense layers.");
+      }
+
+      const denseLayers = [...rawDense].sort((a, b) => (a.layer_index ?? 0) - (b.layer_index ?? 0));
+      for (const layer of denseLayers) {
         if (!Array.isArray(layer.neurons) || layer.neurons.length === 0) {
-          throw new Error(`Layer ${layer.layer_index ?? "?"} has no neurons.`);
+          throw new Error(`Dense layer ${layer.layer_index ?? "?"} has no neurons.`);
         }
         for (const neuron of layer.neurons) {
           const isWeightsArray = Array.isArray(neuron.weights) || ArrayBuffer.isView(neuron.weights);
@@ -462,7 +579,72 @@
         }
       }
 
-      const firstInputLen = layers[0].neurons[0].weights.length;
+      const outputLen = denseLayers[denseLayers.length - 1].neurons.length;
+      if (outputLen !== CLASS_NAMES.length) {
+        throw new Error(
+          `Expected ${CLASS_NAMES.length} output neurons (${CLASS_NAMES.join(", ")}), got ${outputLen}.`
+        );
+      }
+
+      if (rawConv.length > 0) {
+        const convLayers = [...rawConv]
+          .sort((a, b) => (a.layer_index ?? 0) - (b.layer_index ?? 0))
+          .map((layer) => ({
+            layer_index: layer.layer_index ?? layer.layerIndex ?? 0,
+            in_channels: layer.in_channels ?? layer.inChannels,
+            kernel_size: layer.kernel_size ?? layer.kernelSize,
+            stride: layer.stride,
+            padding: layer.padding,
+            filters: layer.filters,
+          }));
+
+        for (let i = 0; i < convLayers.length; i++) {
+          const conv = convLayers[i];
+          if (
+            !Number.isInteger(conv.in_channels) || conv.in_channels <= 0 ||
+            !Number.isInteger(conv.kernel_size) || conv.kernel_size <= 0 ||
+            !Number.isInteger(conv.stride) || conv.stride <= 0 ||
+            !Number.isInteger(conv.padding) || conv.padding < 0
+          ) {
+            throw new Error(`Conv layer ${conv.layer_index} has invalid shape metadata.`);
+          }
+          if (!Array.isArray(conv.filters) || conv.filters.length === 0) {
+            throw new Error(`Conv layer ${conv.layer_index} has no filters.`);
+          }
+          if (i > 0 && conv.in_channels !== convLayers[i - 1].filters.length) {
+            throw new Error(
+              `Conv layer ${conv.layer_index} expects ${conv.in_channels} input channels, but previous layer outputs ${convLayers[i - 1].filters.length}.`
+            );
+          }
+          const expectedWeights = conv.in_channels * conv.kernel_size * conv.kernel_size;
+          for (const filter of conv.filters) {
+            const isWeightsArray = Array.isArray(filter.weights) || ArrayBuffer.isView(filter.weights);
+            if (!isWeightsArray || filter.weights.length !== expectedWeights || typeof filter.bias !== "number") {
+              throw new Error(
+                `Each filter in conv layer ${conv.layer_index} must have ${expectedWeights} weights and a numeric bias.`
+              );
+            }
+          }
+        }
+
+        const channels = convLayers[0].in_channels;
+        if (channels !== 1 && channels !== 3) {
+          throw new Error(`Expected 1 (grayscale) or 3 (RGB) input channels, got ${channels}.`);
+        }
+
+        const flatSize = denseLayers[0].neurons[0].weights.length;
+        const side = inferConvInputSide(convLayers, flatSize);
+        return {
+          kind: "cnn",
+          convLayers,
+          denseLayers,
+          inChannels: channels,
+          width: side,
+          height: side,
+        };
+      }
+
+      const firstInputLen = denseLayers[0].neurons[0].weights.length;
       const side = Math.round(Math.sqrt(firstInputLen));
       if (side <= 0 || side * side !== firstInputLen) {
         throw new Error(
@@ -470,31 +652,123 @@
         );
       }
 
-      const outputLen = layers[layers.length - 1].neurons.length;
-      if (outputLen !== CLASS_NAMES.length) {
-        throw new Error(
-          `Expected ${CLASS_NAMES.length} output neurons (${CLASS_NAMES.join(", ")}), got ${outputLen}.`
-        );
-      }
-
-      return { layers, width: side, height: side };
+      return {
+        kind: "mlp",
+        convLayers: [],
+        denseLayers,
+        inChannels: 1,
+        width: side,
+        height: side,
+      };
     }
 
     function softmax(logits) {
-      const maxVal = Math.max(...logits);
-      const exps = logits.map((v) => Math.exp(v - maxVal));
-      const sum = exps.reduce((a, b) => a + b, 0) || 1.0;
+      let maxVal = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        if (logits[i] > maxVal) maxVal = logits[i];
+      }
+      const exps = new Array(logits.length);
+      let sum = 0;
+      for (let i = 0; i < logits.length; i++) {
+        const e = Math.exp(logits[i] - maxVal);
+        exps[i] = e;
+        sum += e;
+      }
+      sum = sum || 1.0;
       return exps.map((e) => e / sum);
     }
 
-    function forwardPassWithTrace(layers, inputVector) {
-      let current = inputVector;
+    function conv2dForward(conv, inputTensor, inH, inW) {
+      const { in_channels: inC, kernel_size: k, stride, padding, filters } = conv;
+      const paddedH = inH + 2 * padding;
+      const paddedW = inW + 2 * padding;
+      const outH = Math.floor((paddedH - k) / stride) + 1;
+      const outW = Math.floor((paddedW - k) / stride) + 1;
+      const outC = filters.length;
+      const planeSize = outH * outW;
+
+      const zOut = new Array(outC);
+      const aOut = new Array(outC);
+
+      for (let f = 0; f < outC; f++) {
+        const filter = filters[f];
+        const w = filter.weights;
+        const bias = filter.bias;
+        const zPlane = new Float32Array(planeSize);
+        const aPlane = new Float32Array(planeSize);
+
+        for (let oy = 0; oy < outH; oy++) {
+          const sy = oy * stride;
+          const rowOff = oy * outW;
+          for (let ox = 0; ox < outW; ox++) {
+            const sx = ox * stride;
+            let z = bias;
+            let wIdx = 0;
+
+            for (let c = 0; c < inC; c++) {
+              const inPlane = inputTensor[c];
+              for (let ky = 0; ky < k; ky++) {
+                const iy = sy + ky - padding;
+                if (iy < 0 || iy >= inH) {
+                  wIdx += k;
+                  continue;
+                }
+                const inRowOff = iy * inW;
+                for (let kx = 0; kx < k; kx++) {
+                  const ix = sx + kx - padding;
+                  if (ix >= 0 && ix < inW) {
+                    z += w[wIdx] * inPlane[inRowOff + ix];
+                  }
+                  wIdx++;
+                }
+              }
+            }
+
+            zPlane[rowOff + ox] = z;
+            aPlane[rowOff + ox] = z > 0 ? z : 0;
+          }
+        }
+
+        zOut[f] = zPlane;
+        aOut[f] = aPlane;
+      }
+
+      return { inH, inW, outC, outH, outW, zOut, aOut };
+    }
+
+    function forwardPassWithTrace(model, inputTensor) {
+      const convTrace = [];
+      let current;
+
+      if (model.convLayers.length > 0) {
+        let tensor = inputTensor;
+        let curH = model.height;
+        let curW = model.width;
+
+        for (let i = 0; i < model.convLayers.length; i++) {
+          const res = conv2dForward(model.convLayers[i], tensor, curH, curW);
+          convTrace.push(res);
+          tensor = res.aOut;
+          curH = res.outH;
+          curW = res.outW;
+        }
+
+        const planeSize = curH * curW;
+        current = new Float32Array(tensor.length * planeSize);
+        for (let c = 0; c < tensor.length; c++) {
+          current.set(tensor[c], c * planeSize);
+        }
+      } else {
+        current = inputTensor[0];
+      }
+
+      const denseLayers = model.denseLayers;
       const zHistory = [];
 
-      for (let layerIdx = 0; layerIdx < layers.length; layerIdx++) {
-        const layer = layers[layerIdx];
-        const isLast = layerIdx === layers.length - 1;
-        const zValues = new Array(layer.neurons.length);
+      for (let layerIdx = 0; layerIdx < denseLayers.length; layerIdx++) {
+        const layer = denseLayers[layerIdx];
+        const isLast = layerIdx === denseLayers.length - 1;
+        const zValues = new Float32Array(layer.neurons.length);
 
         for (let n = 0; n < layer.neurons.length; n++) {
           const neuron = layer.neurons[n];
@@ -507,24 +781,34 @@
         }
 
         zHistory.push(zValues);
-        current = isLast ? softmax(zValues) : zValues.map((z) => Math.max(0, z));
+        if (isLast) {
+          current = softmax(zValues);
+        } else {
+          const next = new Float32Array(zValues.length);
+          for (let n = 0; n < zValues.length; n++) {
+            next[n] = zValues[n] > 0 ? zValues[n] : 0;
+          }
+          current = next;
+        }
       }
 
-      return { probs: current, zHistory };
+      return { probs: current, zHistory, convTrace };
     }
 
-    // Backpropagate the winning class logit to the 28x28 input to locate what the model focused on
-    function computeFocusCircle(layers, inputVector, zHistory, targetIdx) {
-      const outputLayer = layers[layers.length - 1];
-      let dCurr = new Array(outputLayer.neurons.length).fill(0);
+    // Backpropagate the winning class logit to the input image to locate what the model focused on
+    function computeFocusCircle(model, inputTensor, trace, targetIdx) {
+      const { convLayers, denseLayers } = model;
+      const { zHistory, convTrace } = trace;
+      const outputLayer = denseLayers[denseLayers.length - 1];
+      let dCurr = new Float32Array(outputLayer.neurons.length);
       dCurr[targetIdx] = 1.0;
 
-      for (let layerIdx = layers.length - 1; layerIdx >= 0; layerIdx--) {
-        const layer = layers[layerIdx];
-        const isLast = layerIdx === layers.length - 1;
+      for (let layerIdx = denseLayers.length - 1; layerIdx >= 0; layerIdx--) {
+        const layer = denseLayers[layerIdx];
+        const isLast = layerIdx === denseLayers.length - 1;
         const zValues = zHistory[layerIdx];
         const prevLen = layer.neurons[0].weights.length;
-        const dPrev = new Array(prevLen).fill(0);
+        const dPrev = new Float32Array(prevLen);
 
         for (let n = 0; n < layer.neurons.length; n++) {
           const localGrad = isLast ? dCurr[n] : (zValues[n] > 0 ? dCurr[n] : 0);
@@ -538,17 +822,85 @@
         dCurr = dPrev;
       }
 
+      let dTensor;
+      if (convLayers.length > 0) {
+        const lastRec = convTrace[convTrace.length - 1];
+        const planeSize = lastRec.outH * lastRec.outW;
+        dTensor = new Array(lastRec.outC);
+        for (let c = 0; c < lastRec.outC; c++) {
+          dTensor[c] = dCurr.subarray(c * planeSize, (c + 1) * planeSize);
+        }
+
+        for (let l = convLayers.length - 1; l >= 0; l--) {
+          const conv = convLayers[l];
+          const rec = convTrace[l];
+          const { in_channels: inC, kernel_size: k, stride, padding, filters } = conv;
+          const { inH, inW, outH, outW, zOut } = rec;
+          const dPrev = Array.from({ length: inC }, () => new Float32Array(inH * inW));
+
+          for (let f = 0; f < filters.length; f++) {
+            const w = filters[f].weights;
+            const zPlane = zOut[f];
+            const dPlane = dTensor[f];
+            for (let oy = 0; oy < outH; oy++) {
+              const sy = oy * stride;
+              const rowOff = oy * outW;
+              for (let ox = 0; ox < outW; ox++) {
+                const idx = rowOff + ox;
+                if (zPlane[idx] <= 0) continue;
+                const delta = dPlane[idx];
+                if (delta === 0) continue;
+
+                const sx = ox * stride;
+                let wIdx = 0;
+                for (let c = 0; c < inC; c++) {
+                  const dInPlane = dPrev[c];
+                  for (let ky = 0; ky < k; ky++) {
+                    const iy = sy + ky - padding;
+                    if (iy < 0 || iy >= inH) {
+                      wIdx += k;
+                      continue;
+                    }
+                    const inRowOff = iy * inW;
+                    for (let kx = 0; kx < k; kx++) {
+                      const ix = sx + kx - padding;
+                      if (ix >= 0 && ix < inW) {
+                        dInPlane[inRowOff + ix] += w[wIdx] * delta;
+                      }
+                      wIdx++;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          dTensor = dPrev;
+        }
+      } else {
+        dTensor = [dCurr];
+      }
+
+      const pixelCount = imgWidth * imgHeight;
+      const numChannels = Math.min(dTensor.length, inputTensor.length);
       let maxScore = 0;
-      const scores = new Array(inputVector.length);
-      for (let i = 0; i < inputVector.length; i++) {
-        const s = Math.abs(dCurr[i] * inputVector[i]);
+      const scores = new Float32Array(pixelCount);
+
+      for (let i = 0; i < pixelCount; i++) {
+        let s = 0;
+        for (let c = 0; c < numChannels; c++) {
+          s += Math.abs(dTensor[c][i] * inputTensor[c][i]);
+        }
         scores[i] = s;
         if (s > maxScore) maxScore = s;
       }
 
       if (maxScore === 0) {
-        for (let i = 0; i < dCurr.length; i++) {
-          const s = Math.abs(dCurr[i]);
+        for (let i = 0; i < pixelCount; i++) {
+          let s = 0;
+          for (let c = 0; c < numChannels; c++) {
+            s += Math.abs(dTensor[c][i]);
+          }
           scores[i] = s;
           if (s > maxScore) maxScore = s;
         }
@@ -612,28 +964,45 @@
 
       const imageData = ctx.getImageData(0, 0, imgWidth, imgHeight);
       const pixels = imageData.data;
-      const inputVector = new Array(imgWidth * imgHeight);
+      const pixelCount = imgWidth * imgHeight;
+      let inputTensor;
 
-      for (let i = 0; i < inputVector.length; i++) {
-        const offset = i * 4;
-        const r = pixels[offset];
-        const g = pixels[offset + 1];
-        const b = pixels[offset + 2];
-        // Match `image::DynamicImage::to_luma8()` (Rec. 601 luma)
-        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        inputVector[i] = luma / 255.0;
+      if (inChannels === 3) {
+        const rPlane = new Float32Array(pixelCount);
+        const gPlane = new Float32Array(pixelCount);
+        const bPlane = new Float32Array(pixelCount);
+        for (let i = 0; i < pixelCount; i++) {
+          const offset = i * 4;
+          rPlane[i] = pixels[offset] / 255.0;
+          gPlane[i] = pixels[offset + 1] / 255.0;
+          bPlane[i] = pixels[offset + 2] / 255.0;
+          pixels[offset + 3] = 255;
+        }
+        inputTensor = [rPlane, gPlane, bPlane];
+      } else {
+        const grayPlane = new Float32Array(pixelCount);
+        for (let i = 0; i < pixelCount; i++) {
+          const offset = i * 4;
+          const r = pixels[offset];
+          const g = pixels[offset + 1];
+          const b = pixels[offset + 2];
+          // Match `image::DynamicImage::to_luma8()` (Rec. 601 luma)
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          grayPlane[i] = luma / 255.0;
 
-        const gray = Math.round(luma);
-        pixels[offset] = gray;
-        pixels[offset + 1] = gray;
-        pixels[offset + 2] = gray;
-        pixels[offset + 3] = 255;
+          const gray = Math.round(luma);
+          pixels[offset] = gray;
+          pixels[offset + 1] = gray;
+          pixels[offset + 2] = gray;
+          pixels[offset + 3] = 255;
+        }
+        inputTensor = [grayPlane];
       }
 
       ctx.putImageData(imageData, 0, 0);
       const grayUrl = canvas.toDataURL();
 
-      return { inputVector, grayUrl, sx, sy, cropW, cropH };
+      return { inputTensor, grayUrl, sx, sy, cropW, cropH };
     }
 
     function preprocessImage(file, existingItem = null) {
@@ -695,7 +1064,8 @@
 
       const grayImg = card.querySelector(".preview-gray");
       grayImg.src = item.grayUrl;
-      card.querySelector(".gray-dim-label").textContent = `${imgWidth}×${imgHeight} input`;
+      const modeLabel = inChannels === 3 ? "RGB" : "gray";
+      card.querySelector(".gray-dim-label").textContent = `${imgWidth}×${imgHeight} ${modeLabel}`;
       card.querySelector(".zoom-val").textContent = `${item.zoom.toFixed(1)}×`;
 
       const badge = card.querySelector(".badge");
@@ -706,8 +1076,9 @@
       const dogBar = card.querySelector(".bar-fill.dog");
       const overlayTargets = card.querySelectorAll(".circle-host");
 
-      if (loadedLayers) {
-        const { probs, zHistory } = forwardPassWithTrace(loadedLayers, item.inputVector);
+      if (loadedModel) {
+        const trace = forwardPassWithTrace(loadedModel, item.inputTensor);
+        const { probs } = trace;
         const catPct = (probs[0] ?? 0) * 100;
         const dogPct = (probs[1] ?? 0) * 100;
         const bestIdx = probs[0] >= probs[1] ? 0 : 1;
@@ -721,7 +1092,7 @@
         catBar.style.width = `${catPct.toFixed(1)}%`;
         dogBar.style.width = `${dogPct.toFixed(1)}%`;
 
-        const { cx, cy, r } = computeFocusCircle(loadedLayers, item.inputVector, zHistory, bestIdx);
+        const { cx, cy, r } = computeFocusCircle(loadedModel, item.inputTensor, trace, bestIdx);
         const strokeColor = bestIdx === 0 ? "#f59e0b" : "#34d399";
         const svgMarkup = `
           <svg class="circle-overlay" viewBox="0 0 ${imgWidth} ${imgHeight}" preserveAspectRatio="none">
@@ -777,10 +1148,10 @@
             </div>
             <div class="preview-gray-wrap">
               <div class="preview-gray-box">
-                <img class="preview-gray" alt="${imgWidth}x${imgHeight} grayscale" />
+                <img class="preview-gray" alt="${imgWidth}x${imgHeight} model input" />
                 <div class="circle-host"></div>
               </div>
-              <span class="gray-dim-label">${imgWidth}×${imgHeight} input</span>
+              <span class="gray-dim-label">${imgWidth}×${imgHeight} ${inChannels === 3 ? "RGB" : "gray"}</span>
             </div>
           </div>
           <div class="adjust-bar">
@@ -868,8 +1239,12 @@
       }
     }
 
-    async function parseWeightsFileStreaming(file, onProgress) {
-      const layers = [];
+    async function parseWeightsFileStreaming(file, options = {}) {
+      const { onProgress, shouldAbort } = options;
+      const convLayers = [];
+      const denseLayers = [];
+      let isLegacyArray = false;
+      let paramsRead = 0;
       const stack = [{ type: "root", phase: "value" }];
 
       let inString = false;
@@ -885,6 +1260,16 @@
       const isWs = (c) => c === 32 || c === 10 || c === 13 || c === 9;
       const isNumBody = (c) =>
         (c >= 48 && c <= 57) || c === 46 || c === 45 || c === 43 || c === 101 || c === 69;
+      const isObjType = (t) =>
+        t === "model_obj" || t === "conv_layer" || t === "layer" || t === "neuron" || t === "skip_obj";
+      const isArrType = (t) =>
+        t === "layers" ||
+        t === "conv_layers" ||
+        t === "dense_layers" ||
+        t === "filters" ||
+        t === "neurons" ||
+        t === "weights" ||
+        t === "skip_arr";
 
       const pushValue = (val) => {
         const top = stack[stack.length - 1];
@@ -896,8 +1281,8 @@
         }
         if (top.type === "weights") {
           if (top.phase !== "value_or_end") throw new Error("Expected ',' or ']' in weights.");
-          if (typeof val !== "number" || Number.isNaN(val)) {
-            throw new Error("Weight value must be a valid number.");
+          if (typeof val !== "number" || !Number.isFinite(val)) {
+            throw new Error("Weight value must be a finite number.");
           }
           if (top.len === top.buf.length) {
             const next = new Float32Array(top.buf.length * 2);
@@ -905,6 +1290,17 @@
             top.buf = next;
           }
           top.buf[top.len++] = val;
+          paramsRead++;
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "conv_layer") {
+          if (top.phase !== "value") throw new Error("Unexpected value in conv layer object.");
+          if (top.key === "layer_index" || top.key === "layerIndex") top.obj.layer_index = val;
+          else if (top.key === "in_channels" || top.key === "inChannels") top.obj.in_channels = val;
+          else if (top.key === "kernel_size" || top.key === "kernelSize") top.obj.kernel_size = val;
+          else if (top.key === "stride") top.obj.stride = val;
+          else if (top.key === "padding") top.obj.padding = val;
           top.phase = "comma_or_end";
           return;
         }
@@ -920,7 +1316,13 @@
           if (top.phase !== "value") throw new Error("Unexpected value in neuron object.");
           if (top.key === "bias") {
             top.obj.bias = val;
+            paramsRead++;
           }
+          top.phase = "comma_or_end";
+          return;
+        }
+        if (top.type === "model_obj" || top.type === "skip_obj") {
+          if (top.phase !== "value") throw new Error("Unexpected value in object.");
           top.phase = "comma_or_end";
           return;
         }
@@ -929,17 +1331,12 @@
           top.phase = "comma_or_end";
           return;
         }
-        if (top.type === "skip_obj") {
-          if (top.phase !== "value") throw new Error("Unexpected value in object.");
-          top.phase = "comma_or_end";
-          return;
-        }
         throw new Error("Unexpected value in JSON.");
       };
 
-      const getCurrentLayer = () => {
+      const findEnclosing = (typeA, typeB) => {
         for (let i = stack.length - 1; i >= 0; i--) {
-          if (stack[i].type === "layer") return stack[i].obj;
+          if (stack[i].type === typeA || stack[i].type === typeB) return stack[i];
         }
         return null;
       };
@@ -947,24 +1344,46 @@
       const openObject = () => {
         const top = stack[stack.length - 1];
         if (!top) throw new Error("Unexpected '{'.");
-        if (top.type === "layers" && top.phase === "value_or_end") {
+        if (top.type === "root" && top.phase === "value") {
+          stack.push({ type: "model_obj", phase: "key_or_end", key: "" });
+        } else if (top.type === "conv_layers" && top.phase === "value_or_end") {
+          stack.push({
+            type: "conv_layer",
+            phase: "key_or_end",
+            key: "",
+            obj: {
+              layer_index: convLayers.length,
+              in_channels: null,
+              kernel_size: null,
+              stride: null,
+              padding: null,
+              filters: [],
+            },
+          });
+        } else if (
+          (top.type === "layers" || top.type === "dense_layers") &&
+          top.phase === "value_or_end"
+        ) {
           stack.push({
             type: "layer",
             phase: "key_or_end",
             key: "",
-            obj: { layer_index: layers.length, neurons: [] },
+            obj: { layer_index: denseLayers.length, neurons: [] },
           });
-        } else if (top.type === "neurons" && top.phase === "value_or_end") {
+        } else if (
+          (top.type === "neurons" || top.type === "filters") &&
+          top.phase === "value_or_end"
+        ) {
           stack.push({
             type: "neuron",
             phase: "key_or_end",
             key: "",
             obj: { weights: null, bias: null },
+            targetArr: top.arr,
           });
         } else if (
           (top.type === "skip_arr" && top.phase === "value_or_end") ||
-          ((top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
-            top.phase === "value")
+          (isObjType(top.type) && top.phase === "value")
         ) {
           stack.push({ type: "skip_obj", phase: "key_or_end", key: "" });
         } else {
@@ -976,12 +1395,31 @@
         const top = stack[stack.length - 1];
         if (!top) throw new Error("Unexpected '['.");
         if (top.type === "root" && top.phase === "value") {
+          isLegacyArray = true;
           stack.push({ type: "layers", phase: "value_or_end" });
+        } else if (top.type === "model_obj" && top.phase === "value") {
+          if (top.key === "conv_layers" || top.key === "convLayers") {
+            stack.push({ type: "conv_layers", phase: "value_or_end" });
+          } else if (top.key === "dense_layers" || top.key === "denseLayers") {
+            stack.push({ type: "dense_layers", phase: "value_or_end" });
+          } else {
+            stack.push({ type: "skip_arr", phase: "value_or_end" });
+          }
+        } else if (top.type === "conv_layer" && top.phase === "value" && top.key === "filters") {
+          stack.push({ type: "filters", phase: "value_or_end", arr: top.obj.filters });
         } else if (top.type === "layer" && top.phase === "value" && top.key === "neurons") {
           stack.push({ type: "neurons", phase: "value_or_end", arr: top.obj.neurons });
         } else if (top.type === "neuron" && top.phase === "value" && top.key === "weights") {
-          const curLayer = getCurrentLayer();
-          const expectedLen = curLayer?.neurons?.[0]?.weights?.length || 1024;
+          const enc = findEnclosing("conv_layer", "layer");
+          let expectedLen = 1024;
+          if (enc?.type === "conv_layer") {
+            const c = enc.obj;
+            expectedLen =
+              c.filters?.[0]?.weights?.length ||
+              (c.in_channels && c.kernel_size ? c.in_channels * c.kernel_size * c.kernel_size : 27);
+          } else if (enc?.type === "layer") {
+            expectedLen = enc.obj.neurons?.[0]?.weights?.length || 1024;
+          }
           stack.push({
             type: "weights",
             phase: "value_or_end",
@@ -991,8 +1429,7 @@
           });
         } else if (
           (top.type === "skip_arr" && top.phase === "value_or_end") ||
-          ((top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
-            top.phase === "value")
+          (isObjType(top.type) && top.phase === "value")
         ) {
           stack.push({ type: "skip_arr", phase: "value_or_end" });
         } else {
@@ -1003,13 +1440,8 @@
       const closeFrame = (expectedKind) => {
         const frame = stack.pop();
         if (!frame) throw new Error("Unexpected closing bracket.");
-        const isObj =
-          frame.type === "layer" || frame.type === "neuron" || frame.type === "skip_obj";
-        const isArr =
-          frame.type === "layers" ||
-          frame.type === "neurons" ||
-          frame.type === "weights" ||
-          frame.type === "skip_arr";
+        const isObj = isObjType(frame.type);
+        const isArr = isArrType(frame.type);
 
         if (expectedKind === "}" && !isObj) throw new Error("Unexpected '}'.");
         if (expectedKind === "]" && !isArr) throw new Error("Unexpected ']'.");
@@ -1024,11 +1456,12 @@
           frame.neuron.weights =
             frame.len === frame.buf.length ? frame.buf : frame.buf.slice(0, frame.len);
         } else if (frame.type === "neuron") {
-          const curLayer = getCurrentLayer();
-          if (!curLayer) throw new Error("Neuron outside layer.");
-          curLayer.neurons.push(frame.obj);
+          if (!frame.targetArr) throw new Error("Neuron or filter outside layer.");
+          frame.targetArr.push(frame.obj);
+        } else if (frame.type === "conv_layer") {
+          convLayers.push(frame.obj);
         } else if (frame.type === "layer") {
-          layers.push(frame.obj);
+          denseLayers.push(frame.obj);
         }
 
         const parent = stack[stack.length - 1];
@@ -1057,11 +1490,7 @@
 
       const finishString = (str) => {
         const top = stack[stack.length - 1];
-        if (
-          top &&
-          (top.type === "layer" || top.type === "neuron" || top.type === "skip_obj") &&
-          top.phase === "key_or_end"
-        ) {
+        if (top && isObjType(top.type) && top.phase === "key_or_end") {
           top.key = str;
           top.phase = "colon";
         } else {
@@ -1150,10 +1579,7 @@
             i++;
             const top = stack[stack.length - 1];
             if (!top || top.phase !== "comma_or_end") throw new Error("Unexpected ',' in JSON.");
-            top.phase =
-              top.type === "layer" || top.type === "neuron" || top.type === "skip_obj"
-                ? "key_or_end"
-                : "value_or_end";
+            top.phase = isObjType(top.type) ? "key_or_end" : "value_or_end";
           } else if (c === 34) {
             i++;
             inString = true;
@@ -1184,53 +1610,112 @@
       const reader = file.stream().getReader();
       const decoder = new TextDecoder();
       let bytesRead = 0;
-      let lastYieldBytes = 0;
+      let lastReportBytes = 0;
+      let lastYieldMs = performance.now();
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        bytesRead += value.byteLength;
-        processChunk(decoder.decode(value, { stream: true }));
-        if (bytesRead - lastYieldBytes >= 8 * 1024 * 1024) {
-          lastYieldBytes = bytesRead;
-          if (onProgress) onProgress(bytesRead, file.size);
-          await new Promise((r) => setTimeout(r, 0));
+      const report = () => {
+        if (onProgress) {
+          onProgress({
+            loadedBytes: bytesRead,
+            totalBytes: file.size,
+            convLayers: convLayers.length,
+            denseLayers: denseLayers.length,
+            paramsRead,
+          });
         }
+      };
+
+      const throwIfAborted = async () => {
+        if (shouldAbort && shouldAbort()) {
+          await reader.cancel().catch(() => {});
+          const err = new Error("Weights loading cancelled.");
+          err.name = "AbortError";
+          throw err;
+        }
+      };
+
+      try {
+        while (true) {
+          await throwIfAborted();
+          const { value, done } = await reader.read();
+          if (done) break;
+          await throwIfAborted();
+          bytesRead += value.byteLength;
+          processChunk(decoder.decode(value, { stream: true }));
+
+          const now = performance.now();
+          if (bytesRead - lastReportBytes >= 1024 * 1024 || now - lastYieldMs >= 32) {
+            lastReportBytes = bytesRead;
+            lastYieldMs = now;
+            report();
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+
+        const tail = decoder.decode();
+        if (tail) processChunk(tail);
+        if (inNumber) finishNumber();
+        if (inLiteral) finishLiteral();
+        if (inString || stack.length !== 1 || stack[0].phase !== "done") {
+          throw new Error("Unexpected end of JSON input");
+        }
+        report();
+      } finally {
+        reader.releaseLock();
       }
 
-      const tail = decoder.decode();
-      if (tail) processChunk(tail);
-      if (inNumber) finishNumber();
-      if (inLiteral) finishLiteral();
-      if (inString || stack.length !== 1 || stack[0].phase !== "done") {
-        throw new Error("Unexpected end of JSON input");
-      }
-
-      return layers;
+      return isLegacyArray
+        ? denseLayers
+        : { conv_layers: convLayers, dense_layers: denseLayers };
     }
 
     let weightsLoadGen = 0;
+
+    weightsCancelBtn.addEventListener("click", () => {
+      weightsLoadGen++;
+      weightsProgress.hidden = true;
+      weightsProgressFill.style.width = "0%";
+      weightsStatus.className = "status";
+      weightsStatus.textContent = "Weights loading cancelled.";
+      weightsInput.value = "";
+    });
 
     setupDropzone(weightsDropzone, weightsInput, async (files) => {
       const file = files[0];
       const gen = ++weightsLoadGen;
       const totalMB = (file.size / (1024 * 1024)).toFixed(1);
+
+      // Release previous weights before streaming a new file so RAM doesn't spike 2×
+      loadedModel = null;
+      renderResults();
+
+      weightsProgress.hidden = false;
+      weightsProgressFill.style.width = "0%";
       weightsStatus.className = "status";
-      weightsStatus.textContent = `Parsing ${file.name} (0.0 / ${totalMB} MB)...`;
+      weightsStatus.textContent = `Streaming ${file.name}... 0% (0.0 / ${totalMB} MB)`;
 
       try {
-        const parsed = await parseWeightsFileStreaming(file, (loadedBytes, totalBytes) => {
-          if (gen !== weightsLoadGen) return;
-          const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
-          const loadedMB = (loadedBytes / (1024 * 1024)).toFixed(1);
-          weightsStatus.textContent = `Parsing ${file.name}... ${pct}% (${loadedMB} / ${totalMB} MB)`;
+        const parsed = await parseWeightsFileStreaming(file, {
+          shouldAbort: () => gen !== weightsLoadGen,
+          onProgress: ({ loadedBytes, totalBytes, convLayers, denseLayers, paramsRead }) => {
+            if (gen !== weightsLoadGen) return;
+            const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+            const loadedMB = (loadedBytes / (1024 * 1024)).toFixed(1);
+            weightsProgressFill.style.width = `${pct}%`;
+            const layerInfo =
+              convLayers + denseLayers > 0
+                ? ` • ${convLayers} conv, ${denseLayers} dense`
+                : "";
+            weightsStatus.textContent = `Streaming ${file.name}... ${pct}% (${loadedMB} / ${totalMB} MB${layerInfo} • ${paramsRead.toLocaleString()} params)`;
+          },
         });
         if (gen !== weightsLoadGen) return;
 
-        const validated = validateAndSortLayers(parsed);
-        loadedLayers = validated.layers;
-        imgWidth = validated.width;
-        imgHeight = validated.height;
+        const model = validateAndSortModel(parsed);
+        loadedModel = model;
+        imgWidth = model.width;
+        imgHeight = model.height;
+        inChannels = model.inChannels;
 
         if (uploadedImages.length > 0) {
           uploadedImages = await Promise.all(
@@ -1238,21 +1723,38 @@
           );
         }
 
-        imagesHint.textContent = `Images are resized to ${imgWidth}×${imgHeight} grayscale to match your loaded weights.`;
+        const modeText = inChannels === 3 ? "RGB" : "grayscale";
+        imagesHint.textContent = `Images are resized to ${imgWidth}×${imgHeight} ${modeText} to match your loaded weights.`;
 
-        const shape = loadedLayers.map((l) => l.neurons.length).join(" → ");
-        const totalParams = loadedLayers.reduce(
+        const convParams = model.convLayers.reduce(
+          (sum, c) => sum + c.filters.reduce((s, f) => s + f.weights.length + 1, 0),
+          0
+        );
+        const denseParams = model.denseLayers.reduce(
           (sum, l) => sum + l.neurons.reduce((s, n) => s + n.weights.length + 1, 0),
           0
         );
+        const totalParams = convParams + denseParams;
+        const denseShape = model.denseLayers.map((l) => l.neurons.length).join(" → ");
+        const archSummary =
+          model.convLayers.length > 0
+            ? `Conv: ${model.convLayers.map((c) => `${c.filters.length}×${c.kernel_size}×${c.kernel_size}`).join(" → ")} • Dense: ${denseShape}`
+            : `Layers: ${denseShape}`;
+
+        weightsProgress.hidden = true;
+        weightsProgressFill.style.width = "100%";
         weightsStatus.className = "status ok";
-        weightsStatus.textContent = `Loaded ${file.name} — ${imgWidth}×${imgHeight} (${(imgWidth * imgHeight).toLocaleString()} inputs) • Layers: ${shape} • ${totalParams.toLocaleString()} params`;
+        weightsStatus.textContent = `Loaded ${file.name} (${model.kind.toUpperCase()}) — ${imgWidth}×${imgHeight} ${modeText} • ${archSummary} • ${totalParams.toLocaleString()} params`;
+        weightsInput.value = "";
         renderResults();
       } catch (err) {
-        if (gen !== weightsLoadGen) return;
-        loadedLayers = null;
+        if (gen !== weightsLoadGen || err?.name === "AbortError") return;
+        loadedModel = null;
+        weightsProgress.hidden = true;
+        weightsProgressFill.style.width = "0%";
         weightsStatus.className = "status err";
         weightsStatus.textContent = `Error: ${err.message}`;
+        weightsInput.value = "";
         renderResults();
       }
     });
