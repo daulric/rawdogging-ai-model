@@ -1297,3 +1297,49 @@ pub fn train_cnn_sample(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Lay
 
 
 }
+
+pub fn train_cnn_batch(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], batch: &[ImageSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
+    if !learning_rate.is_finite() || learning_rate <= 0.0 || learning_rate > 1.0 {
+        return Err(
+            "Learning Rate cant be these value; recommend to keep between 0.01 to 1".to_string(),
+        );
+    }
+
+    if dense_layers.is_empty() {
+        return Err("Dense layers cant be empty".to_string());
+    }
+
+    if batch.is_empty() {
+        return Ok(BatchTrainStats {
+            total_loss: 0.0,
+            sample_count: 0,
+            last_output: vec![vec![0.0]],
+        });
+    }
+
+    let use_softmax_ce = {
+        let output_layer = dense_layers.last().unwrap();
+        ptr::fn_addr_eq(output_layer.activation_fn, softmax as fn(&Matrix) -> Matrix)
+    };
+
+    let mut total_loss = 0.0;
+    let mut last_output: Matrix = vec![vec![0.0]];
+
+    for sample in batch {
+        let (sample_loss, output) = train_cnn_sample(
+            conv_layers,
+            dense_layers,
+            sample,
+            learning_rate,
+            use_softmax_ce,
+        )?;
+        total_loss += sample_loss;
+        last_output = output;
+    }
+
+    return Ok(BatchTrainStats {
+        total_loss,
+        sample_count: batch.len(),
+        last_output,
+    })
+}
