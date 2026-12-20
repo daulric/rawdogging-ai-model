@@ -1,9 +1,22 @@
 #![allow(dead_code)]
 use crate::core::matrix::Matrix;
 
+pub fn relu_raw(value: f64) -> f64 {
+    return value.max(0.0);
+}
+
+pub fn sigmoid_raw(value: f64) -> f64 {
+    if value >= 0.0 {
+        return 1.0 / ( 1.0 + (-value).exp() );
+    }
+
+    let exp_value = (value).exp();
+    return exp_value / (1.0 + exp_value);
+}
+
 pub fn relu(matrix: &Matrix) -> Matrix {
     return matrix.iter()
-        .map(|row| row.iter().map(|&value| value.max(0.0)).collect())
+        .map(|row| row.iter().map(|&value| relu_raw(value)).collect())
         .collect();
 }
 
