@@ -59,15 +59,25 @@ Currently `decode_image_batch` only decodes and resizes images. Once you scale u
   - `Neuron::new` currently initializes weights uniformly in `[-1 / sqrt(size), 1 / sqrt(size)]`.
   - For `ReLU` layers (especially 4+ conv layers deep), He scaling (`sqrt(2.0 / size)`) prevents activation variance from shrinking across layers.
 
-### 5. Increase Input Resolution (If GPU Speed Allows)
+### 5. Increase Input Resolution (Pair With a Larger CNN, Not Alone)
 - `IMG_WIDTH = 64`, `IMG_HEIGHT = 64` blurs fine details (ears, whiskers, snouts, fur patterns).
 - Increasing to `96x96` or `128x128` gives the convolutional filters much clearer texture and edge information at the cost of ~2.25x–4x more compute per batch.
+- **Why resolution alone isn't enough:** `GlobalAvgPool2D` collapses the entire spatial map into one number per final conv channel (`32` numbers in the baseline `8 -> 16 -> 32` network) regardless of whether the input is `64x64` or `128x128`. With only 3 conv layers, larger inputs also make `3x3` kernels cover a smaller fraction of the object while slowing training ~4x. Scale up the conv channels + LR decay **first**, then bump resolution so the network has enough capacity to use the extra detail.
 
 ### 6. Longer-Term Architectural Additions
 Once the steps above are in place, further gains typically come from:
 - **Batch Normalization** after Conv2D layers (stabilizes deeper networks and allows higher learning rates).
 - **Dropout** on the hidden dense layer (reduces overfitting if train accuracy climbs much higher than test accuracy).
 - **Residual (Skip) Connections** if going deeper than 5–6 conv layers.
+
+---
+
+## Applicability Across Other Labelled Datasets
+
+These improvements are general-purpose and apply to any labelled image dataset plugged into `src/bin/image_detection.rs` (which builds `num_classes` and one-hot targets dynamically from `classes`), with a few dataset-specific caveats:
+- **Horizontal flip augmentation:** Safe for most natural photo datasets (animals, objects, scenes), **but skip it** if left/right orientation changes the label (e.g., characters/digits like `b` vs `d`, directional arrows, or left/right medical scans).
+- **Many classes (`10+` or `100+`):** Increase the final conv channels (e.g., `256`) and hidden dense width proportionally.
+- **Aspect ratio:** `image_to_tensor3d` uses `resize_exact`, which squashes non-square images; if exact proportions matter, center-crop or pad to square before resizing.
 
 ---
 
