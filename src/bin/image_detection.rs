@@ -8,11 +8,12 @@ use rand::seq::SliceRandom;
 
 use rawdogging_ai_model::aggregation::get_data_set::save_to_file;
 use rawdogging_ai_model::core::activation::{relu, softmax};
-use rawdogging_ai_model::core::gpu::GpuCnnTrainer;
 use rawdogging_ai_model::core::layer::Layer;
 use rawdogging_ai_model::core::layers::conv2d_layer::{Conv2DLayer, Tensor3D};
+use rawdogging_ai_model::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
 use rawdogging_ai_model::core::run::{
-    count_cnn_parameters, export_cnn_weights, forward_cnn, train_cnn_batch, ImageSample,
+    count_cnn_parameters, export_cnn_weights, forward_cnn_pooled, train_cnn_batch_pooled,
+    ImageSample,
 };
 
 const IMG_WIDTH: u32 = 64;
@@ -157,8 +158,8 @@ fn build_one_hot_targets(num_classes: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-fn detect_image_cnn(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], input: &Tensor3D, class_names: &[&str]) -> Result<(String, f64), &'static str> {
-    let output = forward_cnn(conv_layers, dense_layers, input)?;
+fn detect_image_cnn(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], input: &Tensor3D, class_names: &[&str]) -> Result<(String, f64), &'static str> {
+    let output = forward_cnn_pooled(conv_layers, pool_layers, gap, dense_layers, input)?;
     let (best_idx, best_prob) = output
         .iter()
         .enumerate()
@@ -167,7 +168,7 @@ fn detect_image_cnn(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer],
             if curr.1 > best.1 { curr } else { best }
         });
 
-    Ok((class_names[best_idx].to_string(), best_prob))
+    return Ok((class_names[best_idx].to_string(), best_prob))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -222,31 +223,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 3. Build CNN: [3][64][64] -> [8][32][32] -> [16][16][16] -> flatten (4096) -> 32 -> num_classes
+    // 3. Build CNN:
+    //   [3][64][64]
+    //     -> Conv0 (8,  3->8,   k=3, s=1, p=1) -> MaxPool(2, 2) -> [8][32][32]
+    //     -> Conv1 (16, 8->16,  k=3, s=1, p=1) -> MaxPool(2, 2) -> [16][16][16]
+    //     -> Conv2 (32, 16->32, k=3, s=1, p=1) -> MaxPool(2, 2) -> [32][8][8]
+    //     -> GlobalAvgPool2D                                    -> [32]
+    //     -> Dense (32 -> num_classes, softmax)
     let mut conv_layers = vec![
-        Conv2DLayer::new(8, IN_CHANNELS, 3, 2, 1, Some(relu))?,
-        Conv2DLayer::new(16, 8, 3, 2, 1, Some(relu))?,
+        Conv2DLayer::new(8, IN_CHANNELS, 3, 1, 1, Some(relu))?,
+        Conv2DLayer::new(16, 8, 3, 1, 1, Some(relu))?,
+        Conv2DLayer::new(32, 16, 3, 1, 1, Some(relu))?,
     ];
 
-    let flat_size = 16 * (IMG_HEIGHT as usize / 4) * (IMG_WIDTH as usize / 4); // 4096 for 64x64
+    let mut pool_layers = vec![
+        Some(MaxPool2DLayer::new(2, 2)?),
+        Some(MaxPool2DLayer::new(2, 2)?),
+        Some(MaxPool2DLayer::new(2, 2)?),
+    ];
+
+    let mut gap = Some(GlobalAvgPool2D::new());
+
     let mut dense_layers = vec![
-        Layer::new(32, flat_size, Some(relu))?,
         Layer::new(num_classes, 32, Some(softmax))?,
     ];
 
     let params = count_cnn_parameters(&mut conv_layers, &mut dense_layers);
     println!("CNN parameters: {}", params.total_params);
-
-    let gpu_trainer = GpuCnnTrainer::try_new(
-        &conv_layers,
-        IN_CHANNELS,
-        IMG_HEIGHT as usize,
-        IMG_WIDTH as usize,
-        BATCH_SIZE,
-    );
-    if gpu_trainer.is_none() {
-        println!("No suitable GPU found; falling back to CPU for Conv2D.");
-    }
 
     // 4. Stream batches into the model for training
     let epochs = 120;
@@ -276,11 +279,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
-            let stats = if let Some(gpu) = &gpu_trainer {
-                gpu.train_minibatch(&mut dense_layers, &batch_samples, learning_rate)?
-            } else {
-                train_cnn_batch(&mut conv_layers, &mut dense_layers, &batch_samples, learning_rate)?
-            };
+            let stats = train_cnn_batch_pooled(
+                &mut conv_layers,
+                &mut pool_layers,
+                gap.as_mut(),
+                &mut dense_layers,
+                &batch_samples,
+                learning_rate,
+            )?;
             epoch_loss += stats.total_loss;
             epoch_samples += stats.sample_count;
 
@@ -310,10 +316,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(gpu) = &gpu_trainer {
-        gpu.sync_weights_to_conv_layers(&mut conv_layers);
-    }
-
     // 5. Stream evaluation on held-out test set and full dataset
     println!("\n--- Held-out Test Set Results ({} images) ---", test_entries.len());
     let mut test_correct = 0usize;
@@ -321,8 +323,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for batch_entries in test_entries.chunks(BATCH_SIZE) {
         let decoded_batch = decode_image_batch(batch_entries, IMG_WIDTH, IMG_HEIGHT, IN_CHANNELS);
         for (entry, input) in &decoded_batch {
-            let (predicted_label, confidence) =
-                detect_image_cnn(&mut conv_layers, &mut dense_layers, input, &class_names)?;
+            let (predicted_label, confidence) = detect_image_cnn(
+                &mut conv_layers,
+                &mut pool_layers,
+                gap.as_mut(),
+                &mut dense_layers,
+                input,
+                &class_names,
+            )?;
             let is_match = predicted_label == entry.label;
             if is_match {
                 test_correct += 1;
@@ -354,8 +362,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for batch_entries in all_entries.chunks(BATCH_SIZE) {
         let decoded_batch = decode_image_batch(batch_entries, IMG_WIDTH, IMG_HEIGHT, IN_CHANNELS);
         for (entry, input) in &decoded_batch {
-            let (predicted_label, _) =
-                detect_image_cnn(&mut conv_layers, &mut dense_layers, input, &class_names)?;
+            let (predicted_label, _) = detect_image_cnn(
+                &mut conv_layers,
+                &mut pool_layers,
+                gap.as_mut(),
+                &mut dense_layers,
+                input,
+                &class_names,
+            )?;
             if predicted_label == entry.label {
                 all_correct += 1;
             }

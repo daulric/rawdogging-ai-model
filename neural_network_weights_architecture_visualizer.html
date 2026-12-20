@@ -754,6 +754,22 @@
       return `rgb(${Math.round(25 + intensity * 224)}, ${Math.round(22 + intensity * 38)}, ${Math.round(38 + intensity * 68)})`;
     }
 
+    function bezierPoint(src, dst, cp, t) {
+      const u = 1 - t;
+      const uu = u * u;
+      const tt = t * t;
+      const uuu = uu * u;
+      const ttt = tt * t;
+      const cx1 = src.x + cp;
+      const cy1 = src.y;
+      const cx2 = dst.x - cp;
+      const cy2 = dst.y;
+      return {
+        x: uuu * src.x + 3 * uu * t * cx1 + 3 * u * tt * cx2 + ttt * dst.x,
+        y: uuu * src.y + 3 * uu * t * cy1 + 3 * u * tt * cy2 + ttt * dst.y,
+      };
+    }
+
     function TopologyCanvas({ model, selectedLayer, selectedNeuron, onSelectNeuron, threshold }) {
       const canvasRef = useRef(null);
       const wrapRef = useRef(null);
@@ -764,17 +780,21 @@
         const wrap = wrapRef.current;
         if (!canvas || !wrap || !model) return;
 
-        const draw = () => {
+        let layout = null;
+        let rafId = null;
+
+        const computeLayout = () => {
           const rect = wrap.getBoundingClientRect();
           const dpr = window.devicePixelRatio || 1;
-          canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-          canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+          const nextW = Math.max(1, Math.floor(rect.width * dpr));
+          const nextH = Math.max(1, Math.floor(rect.height * dpr));
+          if (canvas.width !== nextW || canvas.height !== nextH) {
+            canvas.width = nextW;
+            canvas.height = nextH;
+          }
 
-          const ctx = canvas.getContext('2d');
-          ctx.scale(dpr, dpr);
           const W = rect.width;
           const H = rect.height;
-          ctx.clearRect(0, 0, W, H);
 
           const firstLayer = model[0];
           const isFirstConv = firstLayer?.kind === 'conv';
@@ -826,15 +846,12 @@
           const colStep = columns.length > 1 ? usableW / (columns.length - 1) : 0;
 
           const allNodes = [];
+          const colHeaders = [];
           columns.forEach((col, cIdx) => {
             const x = padX + cIdx * colStep;
             const count = col.nodes.length;
             const rowStep = count > 1 ? usableH / (count - 1) : 0;
-
-            ctx.font = '600 11px "JetBrains Mono", monospace';
-            ctx.fillStyle = '#94a3b8';
-            ctx.textAlign = 'center';
-            ctx.fillText(col.title, x, 20);
+            colHeaders.push({ title: col.title, x, y: 20 });
 
             col.nodes.forEach((node, nIdx) => {
               node.x = x;
@@ -847,11 +864,10 @@
           });
           nodesRef.current = allNodes;
 
+          const edges = [];
           for (let c = 1; c < columns.length; c++) {
-            const prevColObj = columns[c - 1];
-            const currColObj = columns[c];
-            const prevCol = prevColObj.nodes;
-            const currCol = currColObj.nodes;
+            const prevCol = columns[c - 1].nodes;
+            const currCol = columns[c].nodes;
             const dstLayer = model[c - 1];
             const srcIsConv = c > 1 && model[c - 2]?.kind === 'conv';
             const dstIsConv = dstLayer?.kind === 'conv';
@@ -890,32 +906,132 @@
                 }
 
                 const absW = Math.abs(w);
-                if (!isTargetSelected && absW < threshold) continue;
+                const isSourceSelected = src.type === 'neuron' &&
+                  src.layerIdx === selectedLayer &&
+                  src.nodeIdx === selectedNeuron;
 
-                const cp = (dst.x - src.x) * 0.42;
-                const alpha = isTargetSelected
-                  ? Math.min(0.95, 0.28 + absW * 0.35)
-                  : Math.min(0.45, 0.08 + absW * 0.2);
+                if (!isTargetSelected && !isSourceSelected && absW < threshold) continue;
 
-                ctx.strokeStyle = w >= 0
-                  ? `rgba(34, 211, 238, ${alpha})`
-                  : `rgba(244, 63, 94, ${alpha})`;
-                ctx.lineWidth = isTargetSelected
-                  ? Math.min(3.2, 0.9 + absW * 1.1)
-                  : Math.min(2.0, 0.5 + absW * 0.65);
-
-                ctx.beginPath();
-                ctx.moveTo(src.x, src.y);
-                ctx.bezierCurveTo(src.x + cp, src.y, dst.x - cp, dst.y, dst.x, dst.y);
-                ctx.stroke();
+                edges.push({
+                  src,
+                  dst,
+                  w,
+                  absW,
+                  cp: (dst.x - src.x) * 0.42,
+                  isTargetSelected,
+                  isSourceSelected,
+                });
               }
             }
           }
 
+          layout = { W, H, dpr, colHeaders, allNodes, edges };
+        };
+
+        const drawFrame = (nowMs) => {
+          if (!layout) computeLayout();
+          const { W, H, dpr, colHeaders, allNodes, edges } = layout;
+
+          const ctx = canvas.getContext('2d');
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, W, H);
+
+          // Column headers
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#94a3b8';
+          ctx.textAlign = 'center';
+          for (const hdr of colHeaders) {
+            ctx.fillText(hdr.title, hdr.x, hdr.y);
+          }
+
+          const tSec = nowMs * 0.001;
+
+          // Base edges (non-selected first, then selected incoming/outgoing on top)
+          for (const edge of edges) {
+            if (edge.isTargetSelected || edge.isSourceSelected) continue;
+            const alpha = Math.min(0.45, 0.08 + edge.absW * 0.2);
+            ctx.strokeStyle = edge.w >= 0
+              ? `rgba(34, 211, 238, ${alpha})`
+              : `rgba(244, 63, 94, ${alpha})`;
+            ctx.lineWidth = Math.min(2.0, 0.5 + edge.absW * 0.65);
+            ctx.beginPath();
+            ctx.moveTo(edge.src.x, edge.src.y);
+            ctx.bezierCurveTo(
+              edge.src.x + edge.cp, edge.src.y,
+              edge.dst.x - edge.cp, edge.dst.y,
+              edge.dst.x, edge.dst.y
+            );
+            ctx.stroke();
+          }
+
+          // Highlighted incoming & outgoing edges + animated data pulses
+          const activeEdges = edges.filter(e => e.isTargetSelected || e.isSourceSelected);
+          for (const edge of activeEdges) {
+            const alpha = Math.min(0.95, 0.32 + edge.absW * 0.38);
+            const isOutgoing = edge.isSourceSelected;
+            ctx.strokeStyle = isOutgoing
+              ? (edge.w >= 0 ? `rgba(52, 211, 153, ${alpha})` : `rgba(251, 146, 60, ${alpha})`)
+              : (edge.w >= 0 ? `rgba(34, 211, 238, ${alpha})` : `rgba(244, 63, 94, ${alpha})`);
+            ctx.lineWidth = Math.min(3.2, 1.0 + edge.absW * 1.1);
+            ctx.beginPath();
+            ctx.moveTo(edge.src.x, edge.src.y);
+            ctx.bezierCurveTo(
+              edge.src.x + edge.cp, edge.src.y,
+              edge.dst.x - edge.cp, edge.dst.y,
+              edge.dst.x, edge.dst.y
+            );
+            ctx.stroke();
+
+            // Animate 2 data pulses per active edge
+            const speed = 0.72 + Math.min(0.55, edge.absW * 0.25);
+            const phaseOffset = isOutgoing
+              ? 0.5 + edge.dst.nodeIdx * 0.13
+              : edge.src.nodeIdx * 0.13;
+            const pulseRgb = isOutgoing
+              ? (edge.w >= 0 ? '52, 211, 153' : '251, 146, 60')
+              : (edge.w >= 0 ? '34, 211, 238' : '244, 63, 94');
+
+            for (let p = 0; p < 2; p++) {
+              const t = (tSec * speed + phaseOffset + p * 0.5) % 1;
+              const pt = bezierPoint(edge.src, edge.dst, edge.cp, t);
+              const edgeFade = Math.sin(t * Math.PI);
+              const dotRadius = 2.4 + Math.min(2.2, edge.absW * 0.9);
+
+              // Outer glow
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, dotRadius * 2.4, 0, Math.PI * 2);
+              ctx.fillStyle = `rgba(${pulseRgb}, ${0.28 * edgeFade})`;
+              ctx.fill();
+
+              // Bright core
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
+              ctx.fillStyle = `rgba(248, 250, 252, ${0.95 * edgeFade})`;
+              ctx.fill();
+            }
+          }
+
+          // Nodes
+          const selectedPulse = (Math.sin(tSec * 4.5) + 1) * 0.5;
           for (const node of allNodes) {
             const isSelected = node.type === 'neuron' &&
               node.layerIdx === selectedLayer &&
               node.nodeIdx === selectedNeuron;
+
+            if (isSelected) {
+              // Expanding firing halo around the selected neuron
+              const ringCycle = (tSec * 0.9) % 1;
+              ctx.beginPath();
+              ctx.arc(node.x, node.y, node.radius + 3 + ringCycle * 11, 0, Math.PI * 2);
+              ctx.strokeStyle = `rgba(34, 211, 238, ${(1 - ringCycle) * 0.65})`;
+              ctx.lineWidth = 2;
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.arc(node.x, node.y, node.radius + 4 + selectedPulse * 2.5, 0, Math.PI * 2);
+              ctx.fillStyle = `rgba(34, 211, 238, ${0.14 + selectedPulse * 0.14})`;
+              ctx.fill();
+            }
 
             ctx.beginPath();
             ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
@@ -939,17 +1055,27 @@
               ctx.fillText(node.label, node.x - node.radius - 6, node.y + 3);
             } else {
               ctx.font = '600 11px "JetBrains Mono", monospace';
-              ctx.fillStyle = '#e2e8f0';
+              ctx.fillStyle = isSelected ? '#f8fafc' : '#e2e8f0';
               ctx.textAlign = 'left';
               ctx.fillText(`${node.label} (b=${node.neuron.bias.toFixed(2)})`, node.x + node.radius + 7, node.y + 4);
             }
           }
+
+          rafId = requestAnimationFrame(drawFrame);
         };
 
-        draw();
-        const ro = new ResizeObserver(draw);
+        computeLayout();
+        rafId = requestAnimationFrame(drawFrame);
+
+        const ro = new ResizeObserver(() => {
+          computeLayout();
+        });
         ro.observe(wrap);
-        return () => ro.disconnect();
+
+        return () => {
+          ro.disconnect();
+          if (rafId !== null) cancelAnimationFrame(rafId);
+        };
       }, [model, selectedLayer, selectedNeuron, threshold]);
 
       const handleClick = (e) => {
@@ -1411,6 +1537,24 @@
                       }}
                       threshold={threshold}
                     />
+                    <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono text-slate-400">
+                      <span className="flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-cyan-400"></span>
+                        Incoming (+w)
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-rose-500"></span>
+                        Incoming (-w)
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-emerald-400"></span>
+                        Outgoing (+w)
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-orange-400"></span>
+                        Outgoing (-w)
+                      </span>
+                    </div>
                   </div>
 
                   <div className="lg:col-span-5 bg-surface-900 border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
