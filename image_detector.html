@@ -633,9 +633,11 @@
         }
 
         const flatSize = denseLayers[0].neurons[0].weights.length;
-        const side = inferConvInputSide(convLayers, flatSize);
+        const pooled = flatSize === convLayers[convLayers.length - 1].filters.length;
+        const side = pooled ? 100 : inferConvInputSide(convLayers, flatSize);
         return {
           kind: "cnn",
+          pooled,
           convLayers,
           denseLayers,
           inChannels: channels,
@@ -736,6 +738,30 @@
       return { inH, inW, outC, outH, outW, zOut, aOut };
     }
 
+    function maxPool(planes, h, w) {
+      const outH = Math.floor(h / 2);
+      const outW = Math.floor(w / 2);
+      const indices = [];
+      const out = planes.map((plane) => {
+        const pooledPlane = new Float32Array(outH * outW);
+        const index = new Int32Array(outH * outW);
+        for (let y = 0; y < outH; y++) {
+          for (let x = 0; x < outW; x++) {
+            const i = 2 * y * w + 2 * x;
+            let best = i;
+            for (const j of [i + 1, i + w, i + w + 1]) {
+              if (plane[j] > plane[best]) best = j;
+            }
+            pooledPlane[y * outW + x] = plane[best];
+            index[y * outW + x] = best;
+          }
+        }
+        indices.push(index);
+        return pooledPlane;
+      });
+      return { out, indices, outH, outW };
+    }
+
     function forwardPassWithTrace(model, inputTensor) {
       const convTrace = [];
       let current;
@@ -751,12 +777,23 @@
           tensor = res.aOut;
           curH = res.outH;
           curW = res.outW;
+          if (model.pooled) {
+            const pool = maxPool(tensor, curH, curW);
+            res.pool = pool;
+            tensor = pool.out;
+            curH = pool.outH;
+            curW = pool.outW;
+          }
         }
 
         const planeSize = curH * curW;
-        current = new Float32Array(tensor.length * planeSize);
-        for (let c = 0; c < tensor.length; c++) {
-          current.set(tensor[c], c * planeSize);
+        if (model.pooled) {
+          current = Float32Array.from(tensor, (plane) => plane.reduce((a, b) => a + b, 0) / planeSize);
+        } else {
+          current = new Float32Array(tensor.length * planeSize);
+          for (let c = 0; c < tensor.length; c++) {
+            current.set(tensor[c], c * planeSize);
+          }
         }
       } else {
         current = inputTensor[0];
@@ -825,10 +862,17 @@
       let dTensor;
       if (convLayers.length > 0) {
         const lastRec = convTrace[convTrace.length - 1];
-        const planeSize = lastRec.outH * lastRec.outW;
         dTensor = new Array(lastRec.outC);
-        for (let c = 0; c < lastRec.outC; c++) {
-          dTensor[c] = dCurr.subarray(c * planeSize, (c + 1) * planeSize);
+        if (model.pooled) {
+          const area = lastRec.pool.outH * lastRec.pool.outW;
+          for (let c = 0; c < lastRec.outC; c++) {
+            dTensor[c] = new Float32Array(area).fill(dCurr[c] / area);
+          }
+        } else {
+          const planeSize = lastRec.outH * lastRec.outW;
+          for (let c = 0; c < lastRec.outC; c++) {
+            dTensor[c] = dCurr.subarray(c * planeSize, (c + 1) * planeSize);
+          }
         }
 
         for (let l = convLayers.length - 1; l >= 0; l--) {
@@ -837,6 +881,15 @@
           const { in_channels: inC, kernel_size: k, stride, padding, filters } = conv;
           const { inH, inW, outH, outW, zOut } = rec;
           const dPrev = Array.from({ length: inC }, () => new Float32Array(inH * inW));
+          if (rec.pool) {
+            dTensor = dTensor.map((plane, f) => {
+              const full = new Float32Array(outH * outW);
+              plane.forEach((value, i) => {
+                full[rec.pool.indices[f][i]] += value;
+              });
+              return full;
+            });
+          }
 
           for (let f = 0; f < filters.length; f++) {
             const w = filters[f].weights;
