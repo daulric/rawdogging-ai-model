@@ -60,85 +60,141 @@
     const TEXT_VOCAB = 'abcdefghijklmnopqrstuvwxyz .';
     const TEXT_WINDOW_SIZE = 12;
 
+    function flattenWeights(arr) {
+      if (ArrayBuffer.isView(arr)) return arr;
+      if (!Array.isArray(arr)) return [];
+      const flat = [];
+      const stack = [arr];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (Array.isArray(cur)) {
+          for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i]);
+        } else {
+          flat.push(Number(cur) || 0);
+        }
+      }
+      return Float32Array.from(flat);
+    }
+
+    function normalizeConvLayer(layer, lIdx) {
+      const units = layer.filters ?? layer.units ?? layer.neurons;
+      if (!layer || !Array.isArray(units) || units.length === 0) {
+        throw new Error(`Conv layer ${lIdx} is missing a non-empty "filters" array.`);
+      }
+      const layerIndex = typeof layer.layerIndex === 'number'
+        ? layer.layerIndex
+        : (typeof layer.layer_index === 'number' ? layer.layer_index : lIdx);
+      const inChannels = layer.inChannels ?? layer.in_channels;
+      const kernelSize = layer.kernelSize ?? layer.kernel_size;
+      const stride = layer.stride;
+      const padding = layer.padding;
+
+      return {
+        kind: 'conv',
+        layerIndex,
+        displayName: layer.displayName || layer.name || `Conv ${layerIndex}`,
+        inChannels: Number.isInteger(inChannels) ? inChannels : 1,
+        kernelSize: Number.isInteger(kernelSize) ? kernelSize : 1,
+        stride: Number.isInteger(stride) ? stride : 1,
+        padding: Number.isInteger(padding) ? padding : 0,
+        neurons: units.map((filter, fIdx) => {
+          const rawW = Array.isArray(filter) ? filter : filter?.weights;
+          const isWeightsArr = Array.isArray(rawW) || ArrayBuffer.isView(rawW);
+          if (!isWeightsArr || rawW.length === 0) {
+            throw new Error(`Conv layer ${lIdx}, Filter ${fIdx} is missing a non-empty "weights" array.`);
+          }
+          return {
+            weights: flattenWeights(rawW),
+            bias: typeof filter?.bias === 'number' ? filter.bias : 0,
+          };
+        }),
+      };
+    }
+
+    function normalizeDenseLayer(layer, lIdx, hasConv) {
+      const layerIndex = typeof layer.layerIndex === 'number'
+        ? layer.layerIndex
+        : (typeof layer.layer_index === 'number' ? layer.layer_index : lIdx);
+      const rawType = String(layer.kind || layer.type || '').trim();
+      const defaultName = hasConv
+        ? `Dense ${layerIndex}`
+        : (rawType ? `${rawType} ${layerIndex}` : `Layer ${layerIndex}`);
+
+      let rawUnits = layer.neurons ?? layer.units;
+      if ((!Array.isArray(rawUnits) || rawUnits.length === 0) && Array.isArray(layer.weights) && Array.isArray(layer.weights[0])) {
+        const biases = Array.isArray(layer.biases) ? layer.biases : (Array.isArray(layer.bias) ? layer.bias : []);
+        rawUnits = layer.weights.map((row, idx) => ({
+          weights: row,
+          bias: typeof biases[idx] === 'number' ? biases[idx] : 0,
+        }));
+      }
+
+      if (!layer || !Array.isArray(rawUnits) || rawUnits.length === 0) {
+        throw new Error(`Layer ${lIdx} is missing a non-empty "neurons" (or 2D "weights") array.`);
+      }
+
+      return {
+        kind: 'dense',
+        layerIndex,
+        displayName: layer.displayName || layer.name || defaultName,
+        neurons: rawUnits.map((neuron, nIdx) => {
+          const rawW = Array.isArray(neuron) ? neuron : neuron?.weights;
+          const isWeightsArr = Array.isArray(rawW) || ArrayBuffer.isView(rawW);
+          if (!isWeightsArr || rawW.length === 0) {
+            throw new Error(`Layer ${lIdx}, Neuron ${nIdx} is missing a non-empty "weights" array.`);
+          }
+          return {
+            weights: flattenWeights(rawW),
+            bias: typeof neuron?.bias === 'number' ? neuron.bias : 0,
+          };
+        }),
+      };
+    }
+
     function normalizeParsedModel(raw) {
+      if (raw && !Array.isArray(raw) && typeof raw === 'object' && Array.isArray(raw.layers)) {
+        if (raw.layers.length === 0) {
+          throw new Error('"layers" must be a non-empty JSON array.');
+        }
+        const hasConv = raw.layers.some((l) => {
+          const t = String(l?.kind || l?.type || '').toLowerCase();
+          return t.includes('conv') || Array.isArray(l?.filters);
+        });
+        return raw.layers.map((layer, idx) => {
+          const t = String(layer?.kind || layer?.type || '').toLowerCase();
+          const isConv = t.includes('conv') || Array.isArray(layer?.filters);
+          return isConv ? normalizeConvLayer(layer, idx) : normalizeDenseLayer(layer, idx, hasConv);
+        });
+      }
+
       let rawConv = [];
-      let rawDense = null;
+      let rawDense = [];
 
       if (Array.isArray(raw)) {
         rawDense = raw;
       } else if (raw && typeof raw === 'object') {
         rawConv = raw.conv_layers ?? raw.convLayers ?? [];
-        rawDense = raw.dense_layers ?? raw.denseLayers ?? null;
+        rawDense = raw.dense_layers ?? raw.denseLayers ?? [];
       }
 
       if (!Array.isArray(rawConv)) {
         throw new Error('conv_layers must be a JSON array.');
       }
-      if (!Array.isArray(rawDense) || rawDense.length === 0) {
-        throw new Error('JSON must contain a non-empty array of layers (or "dense_layers").');
+      if (!Array.isArray(rawDense)) {
+        throw new Error('dense_layers must be a JSON array.');
+      }
+      if (rawConv.length === 0 && rawDense.length === 0) {
+        throw new Error('JSON must contain at least one layer ("layers", "conv_layers", "dense_layers", or a layer array).');
       }
 
       const convLayers = [...rawConv]
         .sort((a, b) => (a.layerIndex ?? a.layer_index ?? 0) - (b.layerIndex ?? b.layer_index ?? 0))
-        .map((layer, lIdx) => {
-          if (!layer || !Array.isArray(layer.filters) || layer.filters.length === 0) {
-            throw new Error(`Conv layer ${lIdx} is missing a non-empty "filters" array.`);
-          }
-          const layerIndex = typeof layer.layerIndex === 'number'
-            ? layer.layerIndex
-            : (typeof layer.layer_index === 'number' ? layer.layer_index : lIdx);
-          const inChannels = layer.inChannels ?? layer.in_channels;
-          const kernelSize = layer.kernelSize ?? layer.kernel_size;
-          const stride = layer.stride;
-          const padding = layer.padding;
-
-          return {
-            kind: 'conv',
-            layerIndex,
-            displayName: `Conv ${layerIndex}`,
-            inChannels: Number.isInteger(inChannels) ? inChannels : 1,
-            kernelSize: Number.isInteger(kernelSize) ? kernelSize : 1,
-            stride: Number.isInteger(stride) ? stride : 1,
-            padding: Number.isInteger(padding) ? padding : 0,
-            neurons: layer.filters.map((filter, fIdx) => {
-              const isWeightsArr = Array.isArray(filter?.weights) || ArrayBuffer.isView(filter?.weights);
-              if (!filter || !isWeightsArr || filter.weights.length === 0) {
-                throw new Error(`Conv layer ${lIdx}, Filter ${fIdx} is missing a non-empty "weights" array.`);
-              }
-              return {
-                weights: ArrayBuffer.isView(filter.weights) ? filter.weights : Float32Array.from(filter.weights, (w) => Number(w) || 0),
-                bias: typeof filter.bias === 'number' ? filter.bias : 0,
-              };
-            }),
-          };
-        });
+        .map((layer, lIdx) => normalizeConvLayer(layer, lIdx));
 
       const hasConv = convLayers.length > 0;
       const denseLayers = [...rawDense]
         .sort((a, b) => (a.layerIndex ?? a.layer_index ?? 0) - (b.layerIndex ?? b.layer_index ?? 0))
-        .map((layer, lIdx) => {
-          if (!layer || !Array.isArray(layer.neurons) || layer.neurons.length === 0) {
-            throw new Error(`Layer ${lIdx} is missing a non-empty "neurons" array.`);
-          }
-          const layerIndex = typeof layer.layerIndex === 'number'
-            ? layer.layerIndex
-            : (typeof layer.layer_index === 'number' ? layer.layer_index : lIdx);
-          return {
-            kind: 'dense',
-            layerIndex,
-            displayName: hasConv ? `Dense ${layerIndex}` : `Layer ${layerIndex}`,
-            neurons: layer.neurons.map((neuron, nIdx) => {
-              const isWeightsArr = Array.isArray(neuron?.weights) || ArrayBuffer.isView(neuron?.weights);
-              if (!neuron || !isWeightsArr || neuron.weights.length === 0) {
-                throw new Error(`Layer ${lIdx}, Neuron ${nIdx} is missing a non-empty "weights" array.`);
-              }
-              return {
-                weights: ArrayBuffer.isView(neuron.weights) ? neuron.weights : Float32Array.from(neuron.weights, (w) => Number(w) || 0),
-                bias: typeof neuron.bias === 'number' ? neuron.bias : 0,
-              };
-            }),
-          };
-        });
+        .map((layer, lIdx) => normalizeDenseLayer(layer, lIdx, hasConv));
 
       return [...convLayers, ...denseLayers];
     }
@@ -691,6 +747,259 @@
       return current;
     }
 
+    function softmax(logits) {
+      let maxZ = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        if (logits[i] > maxZ) maxZ = logits[i];
+      }
+      const probs = new Float32Array(logits.length);
+      let expSum = 0;
+      for (let i = 0; i < logits.length; i++) {
+        const e = Math.exp(logits[i] - maxZ);
+        probs[i] = e;
+        expSum += e;
+      }
+      for (let i = 0; i < probs.length; i++) {
+        probs[i] /= expSum || 1;
+      }
+      return probs;
+    }
+
+    function conv2dForward(conv, inputTensor, inH, inW) {
+      const { inChannels: inC, kernelSize: k, stride, padding, neurons: filters } = conv;
+      const paddedH = inH + 2 * padding;
+      const paddedW = inW + 2 * padding;
+      const outH = Math.floor((paddedH - k) / stride) + 1;
+      const outW = Math.floor((paddedW - k) / stride) + 1;
+      const outC = filters.length;
+      const planeSize = outH * outW;
+      const aOut = new Array(outC);
+
+      for (let f = 0; f < outC; f++) {
+        const filter = filters[f];
+        const w = filter.weights;
+        const bias = filter.bias;
+        const aPlane = new Float32Array(planeSize);
+
+        for (let oy = 0; oy < outH; oy++) {
+          const sy = oy * stride;
+          const rowOff = oy * outW;
+          for (let ox = 0; ox < outW; ox++) {
+            const sx = ox * stride;
+            let z = bias;
+            let wIdx = 0;
+
+            for (let c = 0; c < inC; c++) {
+              const inPlane = inputTensor[c] || inputTensor[0];
+              for (let ky = 0; ky < k; ky++) {
+                const iy = sy + ky - padding;
+                if (iy < 0 || iy >= inH) {
+                  wIdx += k;
+                  continue;
+                }
+                const inRowOff = iy * inW;
+                for (let kx = 0; kx < k; kx++) {
+                  const ix = sx + kx - padding;
+                  if (ix >= 0 && ix < inW) {
+                    z += w[wIdx] * inPlane[inRowOff + ix];
+                  }
+                  wIdx++;
+                }
+              }
+            }
+            aPlane[rowOff + ox] = z > 0 ? z : 0;
+          }
+        }
+        aOut[f] = aPlane;
+      }
+      return { outC, outH, outW, aOut };
+    }
+
+    function inferModelInputSpec(model) {
+      if (!model || model.length === 0) return null;
+      const convLayers = model.filter((l) => l.kind === 'conv');
+      const firstDense = model.find((l) => l.kind === 'dense');
+      const outputDim = model[model.length - 1]?.neurons?.length || 0;
+
+      if (convLayers.length > 0) {
+        const inChannels = convLayers[0].inChannels || 1;
+        let side = 32;
+        if (firstDense) {
+          const flatSize = firstDense.neurons[0]?.weights?.length || 0;
+          const lastOutC = convLayers[convLayers.length - 1].neurons.length;
+          if (lastOutC > 0 && flatSize % lastOutC === 0) {
+            const spatialArea = flatSize / lastOutC;
+            const outSide = Math.round(Math.sqrt(spatialArea));
+            if (outSide > 0 && outSide * outSide === spatialArea) {
+              let s = outSide;
+              for (let i = convLayers.length - 1; i >= 0; i--) {
+                const { kernelSize: k, stride, padding } = convLayers[i];
+                s = s * stride - 1 - 2 * padding + k;
+              }
+              if (s > 0) side = s;
+            }
+          }
+        }
+        return {
+          hasConv: true,
+          inChannels,
+          width: side,
+          height: side,
+          flatInputDim: inChannels * side * side,
+          outputDim,
+          isImageModel: true,
+          isTextModel: false,
+        };
+      }
+
+      const flatInputDim = model[0]?.neurons?.[0]?.weights?.length || 0;
+      const isTextModel = flatInputDim === TEXT_WINDOW_SIZE * TEXT_VOCAB.length && outputDim === TEXT_VOCAB.length;
+
+      let imageSpec = null;
+      if (!isTextModel && flatInputDim > 0) {
+        if (flatInputDim % 3 === 0) {
+          const s3 = Math.round(Math.sqrt(flatInputDim / 3));
+          if (s3 > 1 && 3 * s3 * s3 === flatInputDim) {
+            imageSpec = { inChannels: 3, width: s3, height: s3 };
+          }
+        }
+        if (!imageSpec) {
+          const s1 = Math.round(Math.sqrt(flatInputDim));
+          if (s1 > 1 && s1 * s1 === flatInputDim) {
+            imageSpec = { inChannels: 1, width: s1, height: s1 };
+          }
+        }
+      }
+
+      return {
+        hasConv: false,
+        inChannels: imageSpec?.inChannels || 1,
+        width: imageSpec?.width || 0,
+        height: imageSpec?.height || 0,
+        flatInputDim,
+        outputDim,
+        isImageModel: Boolean(imageSpec),
+        isTextModel,
+      };
+    }
+
+    function runUniversalForward(model, inputData, spec) {
+      let tensor = null;
+      let curH = spec?.height || 0;
+      let curW = spec?.width || 0;
+      let flatVec = null;
+
+      if (Array.isArray(inputData) && ArrayBuffer.isView(inputData[0])) {
+        tensor = inputData;
+      } else {
+        flatVec = inputData;
+      }
+
+      for (let lIdx = 0; lIdx < model.length; lIdx++) {
+        const layer = model[lIdx];
+        const isLast = lIdx === model.length - 1;
+
+        if (layer.kind === 'conv') {
+          if (!tensor) {
+            const planeSize = Math.max(1, curH * curW);
+            const ch = layer.inChannels || 1;
+            tensor = Array.from({ length: ch }, (_, c) => {
+              const plane = new Float32Array(planeSize);
+              for (let i = 0; i < planeSize; i++) {
+                plane[i] = flatVec[c * planeSize + i] ?? 0;
+              }
+              return plane;
+            });
+          }
+          const res = conv2dForward(layer, tensor, curH, curW);
+          tensor = res.aOut;
+          curH = res.outH;
+          curW = res.outW;
+          flatVec = null;
+
+          if (isLast) {
+            const planeSize = curH * curW;
+            const logits = new Float32Array(tensor.length * planeSize);
+            for (let c = 0; c < tensor.length; c++) {
+              logits.set(tensor[c], c * planeSize);
+            }
+            return { logits, probs: softmax(logits) };
+          }
+        } else {
+          if (!flatVec && tensor) {
+            const planeSize = curH * curW;
+            flatVec = new Float32Array(tensor.length * planeSize);
+            for (let c = 0; c < tensor.length; c++) {
+              flatVec.set(tensor[c], c * planeSize);
+            }
+            tensor = null;
+          }
+
+          const z = new Float32Array(layer.neurons.length);
+          for (let n = 0; n < layer.neurons.length; n++) {
+            const neuron = layer.neurons[n];
+            let sum = neuron.bias;
+            const w = neuron.weights;
+            const len = Math.min(w.length, flatVec.length);
+            for (let i = 0; i < len; i++) {
+              sum += w[i] * flatVec[i];
+            }
+            z[n] = isLast ? sum : (sum > 0 ? sum : 0);
+          }
+
+          if (isLast) {
+            return { logits: z, probs: softmax(z) };
+          }
+          flatVec = z;
+        }
+      }
+      return { logits: new Float32Array(0), probs: new Float32Array(0) };
+    }
+
+    function extractImageTensor(imgEl, width, height, inChannels) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+
+      const srcW = imgEl.naturalWidth || imgEl.width;
+      const srcH = imgEl.naturalHeight || imgEl.height;
+      const scale = Math.max(width / srcW, height / srcH);
+      const drawW = srcW * scale;
+      const drawH = srcH * scale;
+      const dx = (width - drawW) / 2;
+      const dy = (height - drawH) / 2;
+      ctx.drawImage(imgEl, dx, dy, drawW, drawH);
+
+      const { data } = ctx.getImageData(0, 0, width, height);
+      const planeSize = width * height;
+
+      if (inChannels === 1) {
+        const gray = new Float32Array(planeSize);
+        for (let i = 0; i < planeSize; i++) {
+          const r = data[i * 4];
+          const g = data[i * 4 + 1];
+          const b = data[i * 4 + 2];
+          const luma = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+          gray[i] = luma / 255;
+          data[i * 4] = luma;
+          data[i * 4 + 1] = luma;
+          data[i * 4 + 2] = luma;
+          data[i * 4 + 3] = 255;
+        }
+        ctx.putImageData(new ImageData(data, width, height), 0, 0);
+        return { tensor: [gray], previewUrl: canvas.toDataURL() };
+      }
+
+      const channels = Array.from({ length: inChannels }, () => new Float32Array(planeSize));
+      for (let i = 0; i < planeSize; i++) {
+        if (inChannels >= 1) channels[0][i] = data[i * 4] / 255;
+        if (inChannels >= 2) channels[1][i] = data[i * 4 + 1] / 255;
+        if (inChannels >= 3) channels[2][i] = data[i * 4 + 2] / 255;
+      }
+      return { tensor: channels, previewUrl: canvas.toDataURL() };
+    }
+
     function sampleWithTemperature(probs, temperature = 0.7) {
       if (temperature <= 0) {
         let bestIdx = 0;
@@ -774,6 +1083,21 @@
       const canvasRef = useRef(null);
       const wrapRef = useRef(null);
       const nodesRef = useRef([]);
+      const dragRef = useRef(null);
+      const suppressClickRef = useRef(false);
+      const [isDragging, setIsDragging] = useState(false);
+      const [zoom, setZoom] = useState(1);
+
+      const clampZoom = (z) => Math.max(0.25, Math.min(2.5, Math.round(z * 100) / 100));
+      const handleZoomIn = () => setZoom((z) => clampZoom(z + 0.15));
+      const handleZoomOut = () => setZoom((z) => clampZoom(z - 0.15));
+      const handleResetZoom = () => {
+        setZoom(1);
+        if (wrapRef.current) {
+          wrapRef.current.scrollLeft = 0;
+          wrapRef.current.scrollTop = 0;
+        }
+      };
 
       useEffect(() => {
         const canvas = canvasRef.current;
@@ -784,17 +1108,9 @@
         let rafId = null;
 
         const computeLayout = () => {
-          const rect = wrap.getBoundingClientRect();
+          const wrapW = wrap.clientWidth;
+          const wrapH = wrap.clientHeight;
           const dpr = window.devicePixelRatio || 1;
-          const nextW = Math.max(1, Math.floor(rect.width * dpr));
-          const nextH = Math.max(1, Math.floor(rect.height * dpr));
-          if (canvas.width !== nextW || canvas.height !== nextH) {
-            canvas.width = nextW;
-            canvas.height = nextH;
-          }
-
-          const W = rect.width;
-          const H = rect.height;
 
           const firstLayer = model[0];
           const isFirstConv = firstLayer?.kind === 'conv';
@@ -838,24 +1154,48 @@
             })),
           ];
 
-          const padX = Math.max(84, W * 0.14);
+          const padLeft = Math.max(96, wrapW * 0.12);
+          const padRight = Math.max(140, wrapW * 0.14);
           const padTop = 38;
           const padBottom = 34;
-          const usableW = Math.max(40, W - padX * 2);
+          const minColStep = 200;
+          const minRowStep = 26;
+          const maxNodes = Math.max(1, ...columns.map((c) => c.nodes.length));
+          const minW = padLeft + padRight + Math.max(0, columns.length - 1) * minColStep;
+          const minH = padTop + padBottom + Math.max(0, maxNodes - 1) * minRowStep;
+          const W = Math.max(wrapW, minW);
+          const H = Math.max(240, wrapH, minH);
+
+          const scaledW = Math.max(1, Math.round(W * zoom));
+          const scaledH = Math.max(1, Math.round(H * zoom));
+          const nextW = Math.max(1, Math.floor(scaledW * dpr));
+          const nextH = Math.max(1, Math.floor(scaledH * dpr));
+          if (canvas.width !== nextW || canvas.height !== nextH) {
+            canvas.width = nextW;
+            canvas.height = nextH;
+          }
+          canvas.style.width = `${scaledW}px`;
+          canvas.style.height = `${scaledH}px`;
+
+          const usableW = Math.max(40, W - padLeft - padRight);
           const usableH = Math.max(40, H - padTop - padBottom);
+          const baseUsableH = Math.max(40, wrapH - padTop - padBottom);
           const colStep = columns.length > 1 ? usableW / (columns.length - 1) : 0;
 
           const allNodes = [];
           const colHeaders = [];
           columns.forEach((col, cIdx) => {
-            const x = padX + cIdx * colStep;
+            const x = padLeft + cIdx * colStep;
             const count = col.nodes.length;
-            const rowStep = count > 1 ? usableH / (count - 1) : 0;
+            const colH = count > 1
+              ? Math.min(usableH, Math.max(baseUsableH, (count - 1) * minRowStep))
+              : 0;
+            const rowStep = count > 1 ? colH / (count - 1) : 0;
             colHeaders.push({ title: col.title, x, y: 20 });
 
             col.nodes.forEach((node, nIdx) => {
               node.x = x;
-              node.y = count === 1 ? padTop + usableH / 2 : padTop + nIdx * rowStep;
+              node.y = count === 1 ? padTop + baseUsableH / 2 : padTop + nIdx * rowStep;
               node.radius = node.type === 'input'
                 ? (count > 16 ? 6.5 : 8.5)
                 : (count === 1 ? 16 : count > 20 ? 6.5 : 9.5) + Math.min(4, node.l2 * 0.2);
@@ -933,7 +1273,7 @@
           const { W, H, dpr, colHeaders, allNodes, edges } = layout;
 
           const ctx = canvas.getContext('2d');
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, 0, 0);
           ctx.clearRect(0, 0, W, H);
 
           // Column headers
@@ -1072,18 +1412,77 @@
         });
         ro.observe(wrap);
 
+        const onWheel = (e) => {
+          if (e.ctrlKey || e.metaKey) {
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.08 : 0.92;
+            setZoom((z) => clampZoom(z * factor));
+          }
+        };
+        wrap.addEventListener('wheel', onWheel, { passive: false });
+
         return () => {
+          wrap.removeEventListener('wheel', onWheel);
           ro.disconnect();
           if (rafId !== null) cancelAnimationFrame(rafId);
         };
-      }, [model, selectedLayer, selectedNeuron, threshold]);
+      }, [model, selectedLayer, selectedNeuron, threshold, zoom]);
+
+      const handleMouseDown = (e) => {
+        if (e.button !== 0) return;
+        const wrap = wrapRef.current;
+        if (!wrap) return;
+        suppressClickRef.current = false;
+        dragRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          scrollLeft: wrap.scrollLeft,
+          scrollTop: wrap.scrollTop,
+          dragged: false,
+        };
+      };
+
+      useEffect(() => {
+        const onMouseMove = (e) => {
+          const drag = dragRef.current;
+          const wrap = wrapRef.current;
+          if (!drag || !wrap) return;
+          const dx = e.clientX - drag.startX;
+          const dy = e.clientY - drag.startY;
+          if (!drag.dragged && Math.hypot(dx, dy) > 4) {
+            drag.dragged = true;
+            setIsDragging(true);
+          }
+          if (drag.dragged) {
+            wrap.scrollLeft = drag.scrollLeft - dx;
+            wrap.scrollTop = drag.scrollTop - dy;
+          }
+        };
+        const onMouseUp = () => {
+          if (dragRef.current?.dragged) {
+            suppressClickRef.current = true;
+          }
+          dragRef.current = null;
+          setIsDragging(false);
+        };
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mouseup', onMouseUp);
+        return () => {
+          window.removeEventListener('mousemove', onMouseMove);
+          window.removeEventListener('mouseup', onMouseUp);
+        };
+      }, []);
 
       const handleClick = (e) => {
+        if (suppressClickRef.current) {
+          suppressClickRef.current = false;
+          return;
+        }
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
+        const mx = (e.clientX - rect.left) / zoom;
+        const my = (e.clientY - rect.top) / zoom;
 
         for (const node of nodesRef.current) {
           if (node.type === 'neuron' && Math.hypot(mx - node.x, my - node.y) <= node.radius + 8) {
@@ -1094,8 +1493,41 @@
       };
 
       return (
-        <div ref={wrapRef} className="relative w-full h-[420px] bg-surface-950 rounded-xl border border-slate-800 overflow-hidden">
-          <canvas ref={canvasRef} onClick={handleClick} className="w-full h-full block cursor-pointer" />
+        <div className="relative w-full h-[420px] bg-surface-950 rounded-xl border border-slate-800 overflow-hidden select-none">
+          <div ref={wrapRef} onMouseDown={handleMouseDown} className={`w-full h-full overflow-auto ${isDragging ? 'cursor-grabbing' : 'cursor-grab'}`}>
+            <canvas ref={canvasRef} onClick={handleClick} className="block" />
+          </div>
+          <div className="absolute bottom-3 right-3 z-10 flex items-center gap-1 bg-surface-900/90 backdrop-blur border border-slate-700/80 rounded-lg p-1 shadow-lg font-mono text-[11px] text-slate-200">
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              disabled={zoom <= 0.25}
+              title="Zoom out"
+              className="px-2 py-0.5 rounded hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              −
+            </button>
+            <span className="px-1.5 min-w-[42px] text-center text-slate-300 select-none">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              disabled={zoom >= 2.5}
+              title="Zoom in"
+              className="px-2 py-0.5 rounded hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              onClick={handleResetZoom}
+              title="Reset zoom and scroll"
+              className="px-2 py-0.5 rounded border-l border-slate-700/80 ml-0.5 text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            >
+              Reset
+            </button>
+          </div>
         </div>
       );
     }
@@ -1351,7 +1783,7 @@
         const maxAbs = Math.max(Math.abs(minW), Math.abs(maxW), 1e-6);
         const cols = activeLayer?.kind === 'conv'
           ? Math.max(1, activeLayer.kernelSize)
-          : (weights.length === 300 ? 20 : Math.min(20, Math.max(4, Math.ceil(Math.sqrt(weights.length * 1.4)))));
+          : Math.min(20, Math.max(4, Math.ceil(Math.sqrt(weights.length * 1.4))));
         return {
           count: weights.length,
           minW,
@@ -1366,7 +1798,22 @@
         <div className="min-h-screen bg-surface-950 text-slate-200 p-6">
           <Dialog.Root open={open} onOpenChange={handleOpenChange}>
             <div className={model ? 'max-w-7xl mx-auto flex flex-col gap-6' : 'min-h-[85vh] flex items-center justify-center'}>
-              <div className="flex items-center justify-between gap-4">
+              <div className={model ? 'flex items-center justify-between gap-4' : 'bg-surface-900 border border-slate-800 rounded-2xl p-8 max-w-lg w-full flex flex-col items-center text-center gap-4 shadow-xl'}>
+                {!model && (
+                  <>
+                    <div className="flex flex-col gap-1.5">
+                      <h1 className="text-lg font-semibold text-white font-mono">
+                        Neural Network Weights &amp; Architecture Visualizer
+                      </h1>
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        Inspect topology, weight distributions, and unit parameters for any MLP, CNN, or sequential layer model.
+                      </p>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 bg-surface-950 border border-slate-800 rounded-lg px-3 py-2 w-full">
+                      Supports <span className="text-slate-300">[layers]</span>, <span className="text-slate-300">{'{ layers }'}</span>, <span className="text-slate-300">{'{ conv_layers, dense_layers }'}</span>, or Rust Debug exports
+                    </div>
+                  </>
+                )}
                 {model && modelStats && (
                   <div className="flex flex-wrap items-center gap-3 text-sm font-mono text-slate-300">
                     <div>
@@ -1383,7 +1830,7 @@
                   </div>
                 )}
                 <Dialog.Trigger className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm transition cursor-pointer">
-                  upload
+                  {model ? 'upload' : 'Upload Model JSON'}
                 </Dialog.Trigger>
               </div>
 
@@ -1496,14 +1943,6 @@
                       )}
                     </div>
                   )}
-                </div>
-              )}
-
-              {model && !isTextModel && (
-                <div className="bg-surface-900 border border-slate-800 rounded-xl px-4 py-3 text-xs font-mono text-slate-400">
-                  {model.some((l) => l.kind === 'conv')
-                    ? `CNN model loaded (${model.filter((l) => l.kind === 'conv').length} conv, ${model.filter((l) => l.kind === 'dense').length} dense). Sentence completion only applies to dense text models (336 inputs → 28 outputs).`
-                    : `Sentence completion requires a text model with 336 inputs (12 × 28) and 28 outputs. Loaded model has ${model[0]?.neurons?.[0]?.weights?.length || 0} inputs and ${model[model.length - 1]?.neurons?.length || 0} outputs.`}
                 </div>
               )}
 
@@ -1692,7 +2131,7 @@
                   spellcheck="false"
                   value={jsonText}
                   onChange={(e) => setJsonText(e.target.value)}
-                  placeholder='[{"layerIndex":0,"neurons":[{"weights":[...],"bias":0}]}]'
+                  placeholder='Supports [{"neurons":[{"weights":[...],"bias":0}]}, {"layers":[...]}, or {"conv_layers":[...],"dense_layers":[...]}'
                   className="w-full rounded-lg border border-slate-700 bg-surface-950 p-3 font-mono text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
                 />
 
