@@ -19,7 +19,13 @@ impl Neuron {
             return Err("Neuron input size must be greater than 0.");
         }
 
-        let scale = 1.0 / (size as f64).sqrt();
+        let activate_fn = activation_fn.unwrap_or(relu);
+        
+        let scale = if std::ptr::fn_addr_eq(activate_fn, relu as ActivationFn) {
+            (2.0 / size as f64).sqrt()
+        } else {
+            1.0 / (size as f64).sqrt()
+        };
         let mut rng = rand::rng();
 
         let row = (0..size).map(
@@ -29,7 +35,7 @@ impl Neuron {
         Ok(Self { 
             weights: vec![row],
             bias: 0.0,
-            activation_fn: activation_fn.unwrap_or(relu),
+            activation_fn: activate_fn,
             last_z: vec![vec![0.0]],
             last_output: None
         })

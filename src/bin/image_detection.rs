@@ -5,6 +5,7 @@ use std::thread;
 use image::imageops::FilterType;
 use image::GenericImageView;
 use rand::seq::SliceRandom;
+use rand::Rng;
 
 use rawdogging_ai_model::aggregation::get_data_set::save_to_file;
 use rawdogging_ai_model::core::activation::{relu, softmax};
@@ -149,6 +150,26 @@ fn decode_image_batch<'a>(batch: &'a [ImageEntry], width: u32, height: u32, in_c
     })
 }
 
+fn augment_tensor3d(tensor: &mut Tensor3D, rng: &mut impl Rng) {
+    if rng.random_bool(0.5) {
+        for channel in tensor.iter_mut() {
+            for row in channel.iter_mut() {
+                row.reverse();
+            }
+        }
+    }
+
+    let contrast = rng.random_range(0.9..=1.1);
+    let brightness = rng.random_range(-0.08..=0.08);
+    for channel in tensor.iter_mut() {
+        for row in channel.iter_mut() {
+            for val in row.iter_mut() {
+                *val = ((*val - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
 fn build_one_hot_targets(num_classes: usize) -> Vec<Vec<f64>> {
     (0..num_classes)
         .map(|class_idx| {
@@ -225,19 +246,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 3. Build CNN:
-    //   [3][64][64]
-    //     -> Conv0 (8,  3->8,   k=3, s=1, p=1) -> MaxPool(2, 2) -> [8][32][32]
-    //     -> Conv1 (16, 8->16,  k=3, s=1, p=1) -> MaxPool(2, 2) -> [16][16][16]
-    //     -> Conv2 (32, 16->32, k=3, s=1, p=1) -> MaxPool(2, 2) -> [32][8][8]
-    //     -> GlobalAvgPool2D                                    -> [32]
-    //     -> Dense (32 -> num_classes, softmax)
+   
     let mut conv_layers = vec![
-        Conv2DLayer::new(8, IN_CHANNELS, 3, 1, 1, Some(relu))?,
-        Conv2DLayer::new(16, 8, 3, 1, 1, Some(relu))?,
+        Conv2DLayer::new(16, IN_CHANNELS, 3, 1, 1, Some(relu))?,
         Conv2DLayer::new(32, 16, 3, 1, 1, Some(relu))?,
+        Conv2DLayer::new(64, 32, 3, 1, 1, Some(relu))?,
+        Conv2DLayer::new(128, 64, 3, 1, 1, Some(relu))?,
     ];
 
     let mut pool_layers = vec![
+        Some(MaxPool2DLayer::new(2, 2)?),
         Some(MaxPool2DLayer::new(2, 2)?),
         Some(MaxPool2DLayer::new(2, 2)?),
         Some(MaxPool2DLayer::new(2, 2)?),
@@ -246,7 +264,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gap = Some(GlobalAvgPool2D::new());
 
     let mut dense_layers = vec![
-        Layer::new(num_classes, 32, Some(softmax))?,
+        Layer::new(64, 128, Some(relu))?,
+        Layer::new(num_classes, 64, Some(softmax))?,
     ];
 
     let params = count_cnn_parameters(&mut conv_layers, &mut dense_layers);
@@ -267,7 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Stream batches into the model for training
     let epochs = 120;
-    let learning_rate = 0.01;
+    let lr_max = 0.025;
+    let lr_min = 0.001;
     let log_every = 1;
     let total_batches = train_entries.len().div_ceil(BATCH_SIZE);
     let progress_every = 25usize;
@@ -279,6 +299,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     for epoch in 0..epochs {
+        let progress = if epochs <= 1 {
+            1.0
+        } else {
+            epoch as f64 / (epochs - 1) as f64
+        };
+        let learning_rate =
+            lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
+
         train_entries.shuffle(&mut rng);
         let mut epoch_loss = 0.0;
         let mut epoch_samples = 0usize;
@@ -287,9 +315,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let decoded_batch = decode_image_batch(batch_entries, IMG_WIDTH, IMG_HEIGHT, IN_CHANNELS);
             let batch_samples: Vec<ImageSample> = decoded_batch
                 .into_iter()
-                .map(|(entry, input)| ImageSample {
-                    input,
-                    target: targets[entry.class_idx].iter().map(|&t| vec![t]).collect(),
+                .map(|(entry, mut input)| {
+                    augment_tensor3d(&mut input, &mut rng);
+                    ImageSample {
+                        input,
+                        target: targets[entry.class_idx].iter().map(|&t| vec![t]).collect(),
+                    }
                 })
                 .collect();
 
@@ -326,9 +357,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if log_every > 0 && epoch % log_every == 0 && epoch_samples > 0 {
             println!(
-                "Epoch {}/{}, Loss: {:.6}",
+                "Epoch {}/{}, LR: {:.5}, Loss: {:.6}",
                 epoch + 1,
                 epochs,
+                learning_rate,
                 epoch_loss / epoch_samples as f64
             );
         }
