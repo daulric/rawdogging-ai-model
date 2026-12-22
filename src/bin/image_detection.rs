@@ -21,7 +21,7 @@ use rawdogging_ai_model::core::run::{
 const IMG_WIDTH: u32 = 128;
 const IMG_HEIGHT: u32 = 128;
 const IN_CHANNELS: usize = 3;
-const BATCH_SIZE: usize = 8;
+const BATCH_SIZE: usize = 16;
 const INV_255: f64 = 1.0 / 255.0;
 
 // Lightweight index entry so we don't hold decoded image tensors in RAM

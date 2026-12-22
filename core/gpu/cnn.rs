@@ -934,9 +934,14 @@ impl GpuCnnTrainer {
                     label: Some("conv2d_compute_delta_pass"),
                     timestamp_writes: None,
                 });
+
+                let groups = total_out.div_ceil(64);
+                let gx = groups.min(65535);
+                let gy = groups.div_ceil(65535);
+
                 pass.set_pipeline(&self.compute_delta_pipeline);
                 pass.set_bind_group(0, &layer.bind_group, &[]);
-                pass.dispatch_workgroups(total_out.div_ceil(64), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
             }
 
             if idx > 0 {
