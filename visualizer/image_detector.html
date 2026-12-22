@@ -496,7 +496,7 @@
       });
     }
 
-    function inferConvInputSide(convLayers, flatSize) {
+    function inferConvInputDimensions(convLayers, flatSize) {
       const lastConv = convLayers[convLayers.length - 1];
       const lastOutC = lastConv.filters.length;
       if (lastOutC <= 0 || flatSize % lastOutC !== 0) {
@@ -506,46 +506,44 @@
       }
 
       const spatialArea = flatSize / lastOutC;
-      const outSide = Math.round(Math.sqrt(spatialArea));
-      if (outSide <= 0 || outSide * outSide !== spatialArea) {
+      const candidates = [];
+      for (let outHeight = 1; outHeight <= spatialArea; outHeight++) {
+        if (spatialArea % outHeight !== 0) continue;
+        const outWidth = spatialArea / outHeight;
+        let height = outHeight;
+        let width = outWidth;
+        for (let i = convLayers.length - 1; i >= 0; i--) {
+          const { kernel_size: k, stride, padding } = convLayers[i];
+          height = height * stride - 1 - 2 * padding + k;
+          width = width * stride - 1 - 2 * padding + k;
+        }
+        if (height <= 0 || width <= 0) continue;
+
+        let curC = convLayers[0].in_channels;
+        let curHeight = height;
+        let curWidth = width;
+        for (const { in_channels: ic, kernel_size: k, stride, padding, filters } of convLayers) {
+          if (ic !== curC) break;
+          const paddedHeight = curHeight + 2 * padding;
+          const paddedWidth = curWidth + 2 * padding;
+          if (paddedHeight < k || paddedWidth < k) break;
+          curHeight = Math.floor((paddedHeight - k) / stride) + 1;
+          curWidth = Math.floor((paddedWidth - k) / stride) + 1;
+          curC = filters.length;
+        }
+        if (curC === lastOutC && curHeight * curWidth * curC === flatSize) {
+          candidates.push({ width, height });
+        }
+      }
+
+      if (candidates.length === 0) {
         throw new Error(
-          `Flattened feature map (${lastOutC} filters, ${spatialArea} pixels/map) is not square.`
+          `Could not infer input dimensions: ${lastOutC} filters and ${spatialArea} pixels/map do not match the conv layers.`
         );
       }
-
-      let side = outSide;
-      for (let i = convLayers.length - 1; i >= 0; i--) {
-        const { kernel_size: k, stride, padding } = convLayers[i];
-        side = side * stride - 1 - 2 * padding + k;
-      }
-
-      if (side <= 0) {
-        throw new Error("Could not infer a positive input image size from conv layers.");
-      }
-
-      // Verify forward shapes match flatSize exactly
-      let curC = convLayers[0].in_channels;
-      let curSide = side;
-      for (let i = 0; i < convLayers.length; i++) {
-        const { in_channels: ic, kernel_size: k, stride, padding, filters } = convLayers[i];
-        if (ic !== curC) {
-          throw new Error(`Conv layer ${i} expects ${ic} channels, got ${curC}.`);
-        }
-        const padded = curSide + 2 * padding;
-        if (padded < k) {
-          throw new Error(`Conv layer ${i} padded size (${padded}) is smaller than kernel (${k}).`);
-        }
-        curSide = Math.floor((padded - k) / stride) + 1;
-        curC = filters.length;
-      }
-
-      if (curC * curSide * curSide !== flatSize) {
-        throw new Error(
-          `Inferred ${side}×${side} input produces ${curC * curSide * curSide} flattened features, expected ${flatSize}.`
-        );
-      }
-
-      return side;
+      // Prefer the least distorted input when several output factor pairs are valid.
+      candidates.sort((a, b) => Math.abs(a.width - a.height) - Math.abs(b.width - b.height));
+      return candidates[0];
     }
 
     function validateAndSortModel(raw) {
@@ -634,15 +632,15 @@
 
         const flatSize = denseLayers[0].neurons[0].weights.length;
         const pooled = flatSize === convLayers[convLayers.length - 1].filters.length;
-        const side = pooled ? 100 : inferConvInputSide(convLayers, flatSize);
+        const dimensions = pooled ? { width: 100, height: 100 } : inferConvInputDimensions(convLayers, flatSize);
         return {
           kind: "cnn",
           pooled,
           convLayers,
           denseLayers,
           inChannels: channels,
-          width: side,
-          height: side,
+          width: dimensions.width,
+          height: dimensions.height,
         };
       }
 
