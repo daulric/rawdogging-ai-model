@@ -217,13 +217,14 @@ impl GpuCnnTrainer {
             label: Some("dense_compute_shader"),
             source: wgpu::ShaderSource::Wgsl(DENSE_SHADER_SRC.into()),
         });
+
         let dense_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dense_bgl"),
             entries: &[
                 buffer_bgl_entry(0, wgpu::BufferBindingType::Uniform),
                 buffer_bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }),
                 buffer_bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
-                buffer_bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+                buffer_bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
                 buffer_bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
                 buffer_bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }),
                 buffer_bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }),

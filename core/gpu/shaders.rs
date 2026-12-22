@@ -524,16 +524,16 @@ struct DenseParams {
 };
 
 @group(0) @binding(0) var<uniform> params: DenseParams;
-@group(0) @binding(1) var<storage, read_write> weights: array<f32>; // [out_features * in_features]
-@group(0) @binding(2) var<storage, read_write> biases: array<f32>;  // [out_features]
-@group(0) @binding(3) var<storage, read> input_buf: array<f32>;     // [batch_size * in_features]
-@group(0) @binding(4) var<storage, read_write> z_buf: array<f32>;     // [batch_size * out_features]
-@group(0) @binding(5) var<storage, read_write> a_buf: array<f32>;     // [batch_size * out_features]
-@group(0) @binding(6) var<storage, read_write> delta_buf: array<f32>; // [batch_size * out_features]
-@group(0) @binding(7) var<storage, read_write> grad_out_buf: array<f32>; // [batch_size * out_features]
-@group(0) @binding(8) var<storage, read_write> grad_in_buf: array<f32>;  // [batch_size * in_features]
-@group(0) @binding(9) var<storage, read> targets_buf: array<f32>;       // [batch_size * out_features]
-@group(0) @binding(10) var<storage, read_write> loss_buf: array<f32>;     // [batch_size]
+@group(0) @binding(1) var<storage, read_write> weights: array<f32>;
+@group(0) @binding(2) var<storage, read_write> biases: array<f32>;
+@group(0) @binding(3) var<storage, read> input_buf: array<f32>;
+@group(0) @binding(4) var<storage, read_write> z_buf: array<f32>;
+@group(0) @binding(5) var<storage, read_write> a_buf: array<f32>;
+@group(0) @binding(6) var<storage, read_write> delta_buf: array<f32>;
+@group(0) @binding(7) var<storage, read_write> grad_out_buf: array<f32>;
+@group(0) @binding(8) var<storage, read_write> grad_in_buf: array<f32>;
+@group(0) @binding(9) var<storage, read> targets_buf: array<f32>;
+@group(0) @binding(10) var<storage, read_write> loss_buf: array<f32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn dense_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -555,7 +555,6 @@ fn dense_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
     z_buf[idx] = sum;
 
     if (params.is_last_layer == 1u) {
-        // Keep logits in a_buf for fused softmax + cross-entropy
         a_buf[idx] = sum;
         return;
     }
@@ -572,31 +571,37 @@ fn dense_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(1, 1, 1)
 fn softmax_ce_loss_and_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = gid.x;
-    if (b >= params.batch_size) {
+    if (b >= params.batch_size || params.out_features == 0u) {
         return;
     }
 
     let base = b * params.out_features;
-    var max_logit: f32 = -3.40282347e+38;
-    for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
-        max_logit = max(max_logit, a_buf[base + c]);
+    var max_logit: f32 = a_buf[base];
+    for (var c: u32 = 1u; c < params.out_features; c = c + 1u) {
+        let v = a_buf[base + c];
+        if (v > max_logit) {
+            max_logit = v;
+        }
     }
 
     var sum_exp: f32 = 0.0;
     for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
-        sum_exp = sum_exp + exp(a_buf[base + c] - max_logit);
+        let e = exp(a_buf[base + c] - max_logit);
+        delta_buf[base + c] = e;
+        sum_exp = sum_exp + e;
     }
-    let safe_sum = max(sum_exp, 1e-12);
 
+    let safe_sum: f32 = max(sum_exp, 0.000001);
     var ce_loss: f32 = 0.0;
+
     for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
-        let prob = exp(a_buf[base + c] - max_logit) / safe_sum;
-        let target = targets_buf[base + c];
+        let prob: f32 = delta_buf[base + c] / safe_sum;
+        let target_val: f32 = targets_buf[base + c];
         a_buf[base + c] = prob;
-        if (target > 0.0) {
-            ce_loss = ce_loss - target * log(max(prob, 1e-12));
+        if (target_val > 0.0) {
+            ce_loss = ce_loss - target_val * log(max(prob, 0.000001));
         }
-        delta_buf[base + c] = prob - target;
+        delta_buf[base + c] = prob - target_val;
     }
 
     loss_buf[b] = ce_loss;
@@ -617,7 +622,11 @@ fn dense_compute_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var deriv: f32 = 1.0;
     if (params.act_kind == 0u) {
-        deriv = select(0.0, 1.0, z_val > 0.0);
+        if (z_val > 0.0) {
+            deriv = 1.0;
+        } else {
+            deriv = 0.0;
+        }
     } else if (params.act_kind == 1u) {
         deriv = a_val * (1.0 - a_val);
     }
