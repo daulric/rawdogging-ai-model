@@ -264,6 +264,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gap = Some(GlobalAvgPool2D::new());
 
     let mut dense_layers = vec![
+        Layer::new(128, 256, Some(relu))?,
+        Layer::new(64, 128, Some(relu))?,
         Layer::new(num_classes, 64, Some(softmax))?,
     ];
 
