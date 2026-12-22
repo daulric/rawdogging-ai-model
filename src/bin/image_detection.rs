@@ -284,7 +284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Stream batches into the model for training
-    let epochs = 120;
+    let epochs = 100;
     let lr_max = 0.025;
     let lr_min = 0.001;
     let log_every = 1;
