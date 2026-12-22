@@ -272,10 +272,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let params = count_cnn_parameters(&mut conv_layers, &mut dense_layers);
     println!("CNN parameters: {}", params.total_params);
 
-    let gpu_trainer = GpuCnnTrainer::try_new_pooled(
+    let gpu_trainer = GpuCnnTrainer::try_new_pooled_full_gpu(
         &conv_layers,
         &pool_layers,
         gap.is_some(),
+        &dense_layers,
         IN_CHANNELS,
         IMG_HEIGHT as usize,
         IMG_WIDTH as usize,
@@ -326,7 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
 
             let stats = if let Some(gpu) = &gpu_trainer {
-                gpu.train_minibatch(&mut dense_layers, &batch_samples, learning_rate)?
+                gpu.train_minibatch_full_gpu(&batch_samples, learning_rate)?
             } else {
                 train_cnn_batch_pooled(
                     &mut conv_layers,

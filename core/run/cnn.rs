@@ -6,7 +6,6 @@ use crate::core::activation::{relu, sigmoid, softmax};
 use crate::core::layers::dense_layer::Layer;
 use crate::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use crate::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
-use crate::core::gpu::GpuCnnTrainer;
 use crate::core::matrix::Matrix;
 use crate::core::run::types::{
     BatchTrainStats, ImageSample, LayerParams, LiteNeuron, Parameters, SerializedCnnModel,
@@ -398,10 +397,6 @@ pub fn train_cnn_batch(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Laye
         batch,
         learning_rate,
     )
-}
-
-pub fn train_cnn_batch_gpu(gpu: &GpuCnnTrainer, dense_layers: &mut [Layer], batch: &[ImageSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
-    return gpu.train_minibatch(dense_layers, batch, learning_rate)
 }
 
 #[cfg(test)]

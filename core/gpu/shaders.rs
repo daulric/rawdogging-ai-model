@@ -45,6 +45,19 @@ pub(crate) struct PoolGpuParams {
     pub stride: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub(crate) struct DenseGpuParams {
+    pub batch_size: u32,
+    pub in_features: u32,
+    pub out_features: u32,
+    pub act_kind: u32, // 0 = relu, 1 = sigmoid, 2 = linear/logits
+    pub scaled_lr: f32,
+    pub is_last_layer: u32, // 1 for fused softmax+CE head, else 0
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
 pub(crate) const SHADER_SRC: &str = r#"
 struct Params {
     batch_size: u32,
@@ -495,5 +508,176 @@ fn gap_backward(@builtin(global_invocation_id) gid: vec3<u32>) {
     let area = f32(params.in_h * params.in_w);
     let in_idx = (bc * params.in_h + iy) * params.in_w + ix;
     grad_in_buf[in_idx] = grad_out_buf[bc] / area;
+}
+"#;
+
+pub(crate) const DENSE_SHADER_SRC: &str = r#"
+struct DenseParams {
+    batch_size: u32,
+    in_features: u32,
+    out_features: u32,
+    act_kind: u32,
+    scaled_lr: f32,
+    is_last_layer: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: DenseParams;
+@group(0) @binding(1) var<storage, read_write> weights: array<f32>; // [out_features * in_features]
+@group(0) @binding(2) var<storage, read_write> biases: array<f32>;  // [out_features]
+@group(0) @binding(3) var<storage, read> input_buf: array<f32>;     // [batch_size * in_features]
+@group(0) @binding(4) var<storage, read_write> z_buf: array<f32>;     // [batch_size * out_features]
+@group(0) @binding(5) var<storage, read_write> a_buf: array<f32>;     // [batch_size * out_features]
+@group(0) @binding(6) var<storage, read_write> delta_buf: array<f32>; // [batch_size * out_features]
+@group(0) @binding(7) var<storage, read_write> grad_out_buf: array<f32>; // [batch_size * out_features]
+@group(0) @binding(8) var<storage, read_write> grad_in_buf: array<f32>;  // [batch_size * in_features]
+@group(0) @binding(9) var<storage, read> targets_buf: array<f32>;       // [batch_size * out_features]
+@group(0) @binding(10) var<storage, read_write> loss_buf: array<f32>;     // [batch_size]
+
+@compute @workgroup_size(64, 1, 1)
+fn dense_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let out_idx = gid.x;
+    let b = gid.y;
+    if (out_idx >= params.out_features || b >= params.batch_size) {
+        return;
+    }
+
+    let w_base = out_idx * params.in_features;
+    let x_base = b * params.in_features;
+    var sum: f32 = biases[out_idx];
+
+    for (var i: u32 = 0u; i < params.in_features; i = i + 1u) {
+        sum = sum + weights[w_base + i] * input_buf[x_base + i];
+    }
+
+    let idx = b * params.out_features + out_idx;
+    z_buf[idx] = sum;
+
+    if (params.is_last_layer == 1u) {
+        // Keep logits in a_buf for fused softmax + cross-entropy
+        a_buf[idx] = sum;
+        return;
+    }
+
+    var a: f32 = sum;
+    if (params.act_kind == 0u) {
+        a = max(sum, 0.0);
+    } else if (params.act_kind == 1u) {
+        a = 1.0 / (1.0 + exp(-sum));
+    }
+    a_buf[idx] = a;
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn softmax_ce_loss_and_grad(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let b = gid.x;
+    if (b >= params.batch_size) {
+        return;
+    }
+
+    let base = b * params.out_features;
+    var max_logit: f32 = -3.40282347e+38;
+    for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
+        max_logit = max(max_logit, a_buf[base + c]);
+    }
+
+    var sum_exp: f32 = 0.0;
+    for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
+        sum_exp = sum_exp + exp(a_buf[base + c] - max_logit);
+    }
+    let safe_sum = max(sum_exp, 1e-12);
+
+    var ce_loss: f32 = 0.0;
+    for (var c: u32 = 0u; c < params.out_features; c = c + 1u) {
+        let prob = exp(a_buf[base + c] - max_logit) / safe_sum;
+        let target = targets_buf[base + c];
+        a_buf[base + c] = prob;
+        if (target > 0.0) {
+            ce_loss = ce_loss - target * log(max(prob, 1e-12));
+        }
+        delta_buf[base + c] = prob - target;
+    }
+
+    loss_buf[b] = ce_loss;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn dense_compute_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let out_idx = gid.x;
+    let b = gid.y;
+    if (out_idx >= params.out_features || b >= params.batch_size) {
+        return;
+    }
+
+    let idx = b * params.out_features + out_idx;
+    let err_val = grad_out_buf[idx];
+    let z_val = z_buf[idx];
+    let a_val = a_buf[idx];
+
+    var deriv: f32 = 1.0;
+    if (params.act_kind == 0u) {
+        deriv = select(0.0, 1.0, z_val > 0.0);
+    } else if (params.act_kind == 1u) {
+        deriv = a_val * (1.0 - a_val);
+    }
+
+    delta_buf[idx] = err_val * deriv;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn dense_backward_input(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let in_idx = gid.x;
+    let b = gid.y;
+    if (in_idx >= params.in_features || b >= params.batch_size) {
+        return;
+    }
+
+    let d_base = b * params.out_features;
+    var sum: f32 = 0.0;
+    for (var o: u32 = 0u; o < params.out_features; o = o + 1u) {
+        sum = sum + weights[o * params.in_features + in_idx] * delta_buf[d_base + o];
+    }
+
+    grad_in_buf[b * params.in_features + in_idx] = sum;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn dense_update_weights(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let in_idx = gid.x;
+    let out_idx = gid.y;
+    if (in_idx >= params.in_features || out_idx >= params.out_features) {
+        return;
+    }
+
+    var grad: f32 = 0.0;
+    for (var b: u32 = 0u; b < params.batch_size; b = b + 1u) {
+        let d = delta_buf[b * params.out_features + out_idx];
+        if (d != 0.0) {
+            grad = grad + d * input_buf[b * params.in_features + in_idx];
+        }
+    }
+
+    if (grad != 0.0) {
+        let idx = out_idx * params.in_features + in_idx;
+        weights[idx] = weights[idx] - params.scaled_lr * grad;
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn dense_update_biases(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let out_idx = gid.x;
+    if (out_idx >= params.out_features) {
+        return;
+    }
+
+    var grad: f32 = 0.0;
+    for (var b: u32 = 0u; b < params.batch_size; b = b + 1u) {
+        grad = grad + delta_buf[b * params.out_features + out_idx];
+    }
+
+    if (grad != 0.0) {
+        biases[out_idx] = biases[out_idx] - params.scaled_lr * grad;
+    }
 }
 "#;
