@@ -9,7 +9,7 @@ use crate::core::gpu::shaders::{
     ConvGpuParams, DenseGpuParams, PoolGpuParams, CONV_SHADER_SRC, DENSE_SHADER_SRC,
     POOL_SHADER_SRC,
 };
-use crate::core::layers::convolutional_layer::{Conv2DLayer};
+use crate::core::layers::convolutional_layer::Conv2DLayer;
 use crate::core::layers::dense_layer::Layer;
 use crate::core::layers::pooling_layer::MaxPool2DLayer;
 use crate::core::run::{BatchTrainStats, ImageSample};
@@ -74,6 +74,7 @@ struct GpuDenseLayerState {
     a_buf: wgpu::Buffer,
     delta_buf: wgpu::Buffer,
     grad_out_buf: wgpu::Buffer,
+    grad_in_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
@@ -169,10 +170,14 @@ impl GpuCnnTrainer {
             })
         };
         let forward_pipeline = make_conv_pl("conv2d_forward_pipeline", "conv2d_forward");
-        let compute_delta_pipeline = make_conv_pl("conv2d_compute_delta_pipeline", "conv2d_compute_delta");
-        let backward_input_pipeline = make_conv_pl("conv2d_backward_input_pipeline", "conv2d_backward_input");
-        let update_weights_pipeline = make_conv_pl("conv2d_update_weights_pipeline", "conv2d_update_weights");
-        let update_biases_pipeline = make_conv_pl("conv2d_update_biases_pipeline", "conv2d_update_biases");
+        let compute_delta_pipeline =
+            make_conv_pl("conv2d_compute_delta_pipeline", "conv2d_compute_delta");
+        let backward_input_pipeline =
+            make_conv_pl("conv2d_backward_input_pipeline", "conv2d_backward_input");
+        let update_weights_pipeline =
+            make_conv_pl("conv2d_update_weights_pipeline", "conv2d_update_weights");
+        let update_biases_pipeline =
+            make_conv_pl("conv2d_update_biases_pipeline", "conv2d_update_biases");
 
         let pool_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pool_compute_shader"),
@@ -204,8 +209,10 @@ impl GpuCnnTrainer {
                 cache: None,
             })
         };
-        let max_pool_forward_pipeline = make_pool_pl("max_pool_forward_pipeline", "max_pool_forward");
-        let max_pool_backward_pipeline = make_pool_pl("max_pool_backward_pipeline", "max_pool_backward");
+        let max_pool_forward_pipeline =
+            make_pool_pl("max_pool_forward_pipeline", "max_pool_forward");
+        let max_pool_backward_pipeline =
+            make_pool_pl("max_pool_backward_pipeline", "max_pool_backward");
         let gap_forward_pipeline = make_pool_pl("gap_forward_pipeline", "gap_forward");
         let gap_backward_pipeline = make_pool_pl("gap_backward_pipeline", "gap_backward");
 
@@ -246,7 +253,8 @@ impl GpuCnnTrainer {
             })
         };
         let dense_forward_pipeline = make_dense_pl("dense_forward_pipeline", "dense_forward");
-        let softmax_ce_pipeline = make_dense_pl("softmax_ce_pipeline", "softmax_ce_loss_and_grad");
+        let softmax_ce_pipeline =
+            make_dense_pl("softmax_ce_pipeline", "softmax_ce_loss_and_grad");
         let dense_delta_pipeline = make_dense_pl("dense_delta_pipeline", "dense_compute_delta");
         let dense_backward_input_pipeline =
             make_dense_pl("dense_backward_input_pipeline", "dense_backward_input");
@@ -272,7 +280,10 @@ impl GpuCnnTrainer {
         if inputs_bytes > limits.max_storage_buffer_binding_size as u64
             || inputs_bytes > limits.max_buffer_size
         {
-            eprintln!("GPU CNN setup rejected: input buffer requires {inputs_bytes} bytes, adapter limits are {} bytes per storage binding and {} bytes per buffer.", limits.max_storage_buffer_binding_size, limits.max_buffer_size);
+            eprintln!(
+                "GPU CNN setup rejected: input buffer requires {inputs_bytes} bytes, adapter limits are {} bytes per storage binding and {} bytes per buffer.",
+                limits.max_storage_buffer_binding_size, limits.max_buffer_size
+            );
             return None;
         }
         let inputs_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -282,7 +293,6 @@ impl GpuCnnTrainer {
             mapped_at_creation: false,
         });
 
-        // Build Conv + Pool states (same layout as your existing code)
         let mut cur_c = in_c;
         let mut cur_h = in_h;
         let mut cur_w = in_w;
@@ -290,13 +300,19 @@ impl GpuCnnTrainer {
 
         for (idx, conv) in conv_layers.iter().enumerate() {
             if conv.in_channels != cur_c {
-                eprintln!("GPU CNN setup rejected: convolution layer {idx} expects {} input channels, previous layer produces {cur_c}.", conv.in_channels);
+                eprintln!(
+                    "GPU CNN setup rejected: convolution layer {idx} expects {} input channels, previous layer produces {cur_c}.",
+                    conv.in_channels
+                );
                 return None;
             }
             let padded_h = cur_h + 2 * conv.padding;
             let padded_w = cur_w + 2 * conv.padding;
             if padded_h < conv.kernel_size || padded_w < conv.kernel_size {
-                eprintln!("GPU CNN setup rejected: convolution layer {idx} kernel {} exceeds its padded input {}x{}.", conv.kernel_size, padded_h, padded_w);
+                eprintln!(
+                    "GPU CNN setup rejected: convolution layer {idx} kernel {} exceeds its padded input {}x{}.",
+                    conv.kernel_size, padded_h, padded_w
+                );
                 return None;
             }
             let out_h = (padded_h - conv.kernel_size) / conv.stride + 1;
@@ -312,7 +328,10 @@ impl GpuCnnTrainer {
                 || weights_bytes > limits.max_storage_buffer_binding_size as u64
                 || weights_bytes > limits.max_buffer_size
             {
-                eprintln!("GPU CNN setup rejected: convolution layer {idx} buffers require up to {out_bytes} bytes for activations and {weights_bytes} bytes for weights; adapter limits are {} bytes per storage binding and {} bytes per buffer.", limits.max_storage_buffer_binding_size, limits.max_buffer_size);
+                eprintln!(
+                    "GPU CNN setup rejected: convolution layer {idx} buffers require up to {out_bytes} bytes for activations and {weights_bytes} bytes for weights; adapter limits are {} bytes per storage binding and {} bytes per buffer.",
+                    limits.max_storage_buffer_binding_size, limits.max_buffer_size
+                );
                 return None;
             }
 
@@ -420,7 +439,10 @@ impl GpuCnnTrainer {
 
             let pool_state = if let Some(Some(pool)) = pool_layers.get(idx) {
                 if cur_h < pool.pool_size || cur_w < pool.pool_size {
-                    eprintln!("GPU CNN setup rejected: pooling layer {idx} window {} exceeds its input {}x{}.", pool.pool_size, cur_h, cur_w);
+                    eprintln!(
+                        "GPU CNN setup rejected: pooling layer {idx} window {} exceeds its input {}x{}.",
+                        pool.pool_size, cur_h, cur_w
+                    );
                     return None;
                 }
                 let pool_out_h = (cur_h - pool.pool_size) / pool.stride + 1;
@@ -648,7 +670,9 @@ impl GpuCnnTrainer {
                 .map(|r| r.len())
                 .unwrap_or(0);
             if in_features != expected_in || out_features == 0 {
-                eprintln!("GPU CNN setup rejected: dense layer {d_idx} has {out_features} outputs and expects {in_features} inputs, but the previous stage produces {expected_in}.");
+                eprintln!(
+                    "GPU CNN setup rejected: dense layer {d_idx} has {out_features} outputs and expects {in_features} inputs, but the previous stage produces {expected_in}."
+                );
                 return None;
             }
 
@@ -718,13 +742,13 @@ impl GpuCnnTrainer {
             let grad_out_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dense_grad_out_buf"),
                 size: act_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let grad_in_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dense_grad_in_buf"),
                 size: grad_in_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
 
@@ -769,6 +793,7 @@ impl GpuCnnTrainer {
                 a_buf,
                 delta_buf,
                 grad_out_buf,
+                grad_in_buf,
                 bind_group,
             });
             expected_in = out_features;
@@ -813,7 +838,11 @@ impl GpuCnnTrainer {
         })
     }
 
-    pub fn train_minibatch_full_gpu(&self, batch: &[ImageSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
+    pub fn train_minibatch_full_gpu(
+        &self,
+        batch: &[ImageSample],
+        learning_rate: f64,
+    ) -> Result<BatchTrainStats, String> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 || learning_rate > 1.0 {
             return Err("Learning rate must be finite and in (0.0, 1.0].".to_string());
         }
@@ -835,7 +864,6 @@ impl GpuCnnTrainer {
         let batch_len = batch.len();
         let scaled_lr = (learning_rate / batch_len as f64) as f32;
 
-        // Upload inputs + one-hot targets (only host->device transfer per step)
         let mut flat_inputs = Vec::with_capacity(batch_len * self.in_c * self.in_h * self.in_w);
         let mut flat_targets = Vec::with_capacity(batch_len * self.num_classes);
         for sample in batch {
@@ -847,15 +875,26 @@ impl GpuCnnTrainer {
                 }
             }
             for c in 0..self.num_classes {
-                flat_targets.push(sample.target.get(c).and_then(|r| r.first()).copied().unwrap_or(0.0) as f32);
+                flat_targets.push(
+                    sample
+                        .target
+                        .get(c)
+                        .and_then(|r| r.first())
+                        .copied()
+                        .unwrap_or(0.0) as f32,
+                );
             }
         }
-        self.queue.write_buffer(&self.inputs_buf, 0, bytemuck::cast_slice(&flat_inputs));
-        self.queue.write_buffer(&self.targets_buf, 0, bytemuck::cast_slice(&flat_targets));
+        self.queue
+            .write_buffer(&self.inputs_buf, 0, bytemuck::cast_slice(&flat_inputs));
+        self.queue
+            .write_buffer(&self.targets_buf, 0, bytemuck::cast_slice(&flat_targets));
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("full_gpu_step_encoder"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("full_gpu_step_encoder"),
+            });
 
         // 1. Conv + Pool forward
         for layer in &self.layers {
@@ -873,7 +912,8 @@ impl GpuCnnTrainer {
                 act_kind: layer.act_kind,
                 scaled_lr,
             };
-            self.queue.write_buffer(&layer.params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue
+                .write_buffer(&layer.params_buf, 0, bytemuck::bytes_of(&params));
 
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("conv2d_forward"),
@@ -899,7 +939,8 @@ impl GpuCnnTrainer {
                     pool_size: pool.pool_size as u32,
                     stride: pool.stride as u32,
                 };
-                self.queue.write_buffer(&pool.params_buf, 0, bytemuck::bytes_of(&p));
+                self.queue
+                    .write_buffer(&pool.params_buf, 0, bytemuck::bytes_of(&p));
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("max_pool_forward"),
                     timestamp_writes: None,
@@ -926,7 +967,8 @@ impl GpuCnnTrainer {
                 pool_size: 1,
                 stride: 1,
             };
-            self.queue.write_buffer(&gap.params_buf, 0, bytemuck::bytes_of(&p));
+            self.queue
+                .write_buffer(&gap.params_buf, 0, bytemuck::bytes_of(&p));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gap_forward"),
                 timestamp_writes: None,
@@ -948,7 +990,8 @@ impl GpuCnnTrainer {
                 _pad0: 0,
                 _pad1: 0,
             };
-            self.queue.write_buffer(&d.params_buf, 0, bytemuck::bytes_of(&p));
+            self.queue
+                .write_buffer(&d.params_buf, 0, bytemuck::bytes_of(&p));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dense_forward"),
                 timestamp_writes: None,
@@ -970,8 +1013,17 @@ impl GpuCnnTrainer {
             pass.dispatch_workgroups(batch_len as u32, 1, 1);
         }
 
-        // 5. Dense backward + weight/bias updates
+        // 5. Dense backward + explicit grad_in -> grad_out wiring + weight/bias updates
         for d_idx in (0..self.dense_layers.len()).rev() {
+            if d_idx + 1 < self.dense_layers.len() {
+                let next_grad_in = &self.dense_layers[d_idx + 1].grad_in_buf;
+                let curr_grad_out = &self.dense_layers[d_idx].grad_out_buf;
+                let copy_bytes = (batch_len
+                    * self.dense_layers[d_idx].out_features
+                    * std::mem::size_of::<f32>()) as u64;
+                encoder.copy_buffer_to_buffer(next_grad_in, 0, curr_grad_out, 0, copy_bytes);
+            }
+
             let d = &self.dense_layers[d_idx];
             if !d.is_last_layer {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1010,6 +1062,21 @@ impl GpuCnnTrainer {
                 pass.set_bind_group(0, &d.bind_group, &[]);
                 pass.dispatch_workgroups((d.out_features as u32).div_ceil(64), 1, 1);
             }
+        }
+
+        // Bridge Dense[0] input gradient into GAP / last Conv grad_out_buf
+        if let Some(first_dense) = self.dense_layers.first() {
+            let copy_bytes =
+                (batch_len * first_dense.in_features * std::mem::size_of::<f32>()) as u64;
+            let last_conv = self.layers.last().unwrap();
+            let cnn_grad_dst = if let Some(gap) = &self.gap {
+                &gap.grad_out_buf
+            } else if let Some(pool) = &last_conv.pool {
+                &pool.grad_out_buf
+            } else {
+                &last_conv.grad_out_buf
+            };
+            encoder.copy_buffer_to_buffer(&first_dense.grad_in_buf, 0, cnn_grad_dst, 0, copy_bytes);
         }
 
         // 6. GAP + Pool + Conv backward & updates
@@ -1105,7 +1172,8 @@ impl GpuCnnTrainer {
 
     pub fn sync_weights_to_conv_layers(&self, conv_layers: &mut [Conv2DLayer]) {
         for (gpu_layer, cpu_layer) in self.layers.iter().zip(conv_layers.iter_mut()) {
-            let w_bytes = (gpu_layer.out_c * gpu_layer.patch_size * std::mem::size_of::<f32>()) as u64;
+            let w_bytes =
+                (gpu_layer.out_c * gpu_layer.patch_size * std::mem::size_of::<f32>()) as u64;
             let w_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("conv_w_staging"),
                 size: w_bytes,
@@ -1151,8 +1219,9 @@ impl GpuCnnTrainer {
 
     pub fn sync_weights_to_dense_layers(&self, dense_layers: &mut [Layer]) {
         for (gpu_layer, cpu_layer) in self.dense_layers.iter().zip(dense_layers.iter_mut()) {
-            let w_bytes =
-                (gpu_layer.out_features * gpu_layer.in_features * std::mem::size_of::<f32>()) as u64;
+            let w_bytes = (gpu_layer.out_features
+                * gpu_layer.in_features
+                * std::mem::size_of::<f32>()) as u64;
             let w_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("dense_w_staging"),
                 size: w_bytes,
@@ -1194,5 +1263,10 @@ impl GpuCnnTrainer {
                 neuron.bias = flat_b[n] as f64;
             }
         }
+    }
+
+    pub fn sync_all_weights(&self, conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer]) {
+        self.sync_weights_to_conv_layers(conv_layers);
+        self.sync_weights_to_dense_layers(dense_layers);
     }
 }

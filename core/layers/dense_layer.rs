@@ -1,45 +1,50 @@
 #![allow(dead_code)]
 use rand::Rng;
-use std::ptr;
 
-use crate::core::activation::softmax;
+use crate::core::activation::{relu, softmax};
+use crate::core::activation::{classify_activation, ActivationKind, ActivationFn};
 use crate::core::matrix::Matrix;
 use crate::core::neuron::Neuron;
-use crate::core::neuron::ActivationFn;
-use crate::core::activation::relu;
 
 pub struct Layer {
     pub(crate) neurons: Vec<Neuron>,
     pub(crate) activation_fn: ActivationFn,
+    pub(crate) activation_kind: ActivationKind,
 }
 
 impl Layer {
-    pub fn new(number_of_nuerons: usize, input_size: usize, activation_fn: Option<ActivationFn>) -> Result<Self, &'static str> {
-        if number_of_nuerons <= 0 || input_size <= 0 {
-            return Err("Number of neurons and input size must be greater than 0.")
+    pub fn new(
+        number_of_nuerons: usize,
+        input_size: usize,
+        activation_fn: Option<ActivationFn>,
+    ) -> Result<Self, &'static str> {
+        if number_of_nuerons == 0 || input_size == 0 {
+            return Err("Number of neurons and input size must be greater than 0.");
         }
 
         let activate_fn = activation_fn.unwrap_or(relu);
+        let activation_kind = classify_activation(activate_fn);
 
         let neurons = (0..number_of_nuerons)
             .map(|_| Neuron::new(input_size, Some(activate_fn)))
             .collect::<Result<Vec<Neuron>, _>>()?;
 
-        return Ok(Self {
+        Ok(Self {
             activation_fn: activate_fn,
-            neurons: neurons,
+            activation_kind,
+            neurons,
         })
     }
 
     pub fn get_layer_length(&self) -> usize {
-        return self.neurons.len();
+        self.neurons.len()
     }
 
     pub fn get_weights(&self) -> Matrix {
-        return self.neurons
+        self.neurons
             .iter()
             .flat_map(|n| n.weights.clone())
-            .collect();
+            .collect()
     }
 
     pub fn set_weights(&mut self, weights: Vec<Matrix>) -> Result<(), &'static str> {
@@ -51,23 +56,23 @@ impl Layer {
             neuron.set_weights(weight)?;
         }
 
-        return Ok(());
+        Ok(())
     }
 
     pub fn generate_random_weights(&self, scale: Option<f64>) -> Vec<Matrix> {
         let scaled_num = scale.unwrap_or(1.0);
         let mut rng = rand::rng();
 
-        return self.neurons
+        self.neurons
             .iter()
             .map(|neuron| {
                 let weights = (0..neuron.weights[0].len())
                     .map(|_| rng.random_range(-1.0..1.0) * scaled_num)
                     .collect();
 
-                return vec![weights];
+                vec![weights]
             })
-            .collect();
+            .collect()
     }
 
     pub fn set_biases(&mut self, biases: Vec<f64>) -> Result<(), &'static str> {
@@ -79,20 +84,20 @@ impl Layer {
             neuron.set_bias(bias)?;
         }
 
-        return Ok(());
+        Ok(())
     }
 
     pub fn generate_random_biases(&self, scale: f64) -> Vec<f64> {
         let mut rng = rand::rng();
-        
-        return self.neurons
+
+        self.neurons
             .iter()
-            .map(|_| rng.random_range(-1.0..1.0) * scale )
-            .collect();
+            .map(|_| rng.random_range(-1.0..1.0) * scale)
+            .collect()
     }
 
     pub fn activate(&mut self, inputs: &Matrix) -> Matrix {
-        if ptr::fn_addr_eq(self.activation_fn, softmax as ActivationFn) {
+        if self.activation_kind == ActivationKind::Softmax {
             let logits: Matrix = self
                 .neurons
                 .iter_mut()
@@ -117,15 +122,11 @@ impl Layer {
             }
 
             return probs;
-
         }
 
-        return self.neurons
+        self.neurons
             .iter_mut()
-            .flat_map(|neuron| neuron.activate(&inputs))
-            .collect();
-
+            .flat_map(|neuron| neuron.activate(inputs))
+            .collect()
     }
-
-
 }

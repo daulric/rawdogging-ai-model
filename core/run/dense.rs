@@ -1,9 +1,6 @@
-#![allow(dead_code)]
-
-use std::ptr;
 use std::thread;
 
-use crate::core::activation::{relu, sigmoid, softmax};
+use crate::core::activation::{classify_activation, softmax, ActivationKind};
 use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::run::types::{
@@ -28,20 +25,9 @@ pub fn forward_pass_flat(layers: &mut [Layer], input: &[f64]) -> Matrix {
         return Vec::new();
     }
 
-    let is_softmax = ptr::fn_addr_eq(
-        layers[0].activation_fn,
-        softmax as fn(&Matrix) -> Matrix,
-    );
-    let is_relu = ptr::fn_addr_eq(
-        layers[0].activation_fn,
-        relu as fn(&Matrix) -> Matrix,
-    );
-    let is_sigmoid = ptr::fn_addr_eq(
-        layers[0].activation_fn,
-        sigmoid as fn(&Matrix) -> Matrix,
-    );
+    let l0_kind = layers[0].activation_kind;
 
-    let mut current: Matrix = if is_softmax {
+    let mut current: Matrix = if l0_kind == ActivationKind::Softmax {
         let logits: Matrix = layers[0]
             .neurons
             .iter_mut()
@@ -68,12 +54,18 @@ pub fn forward_pass_flat(layers: &mut [Layer], input: &[f64]) -> Matrix {
                 for (&w, &x) in neuron.weights[0].iter().zip(input.iter()) {
                     z += w * x;
                 }
-                let a = if is_relu {
-                    if z > 0.0 { z } else { 0.0 }
-                } else if is_sigmoid {
-                    1.0 / (1.0 + (-z).exp())
-                } else {
-                    (neuron.activation_fn)(&vec![vec![z]])[0][0]
+                let a = match l0_kind {
+                    ActivationKind::Relu => {
+                        if z > 0.0 {
+                            z
+                        } else {
+                            0.0
+                        }
+                    }
+                    ActivationKind::Sigmoid => 1.0 / (1.0 + (-z).exp()),
+                    ActivationKind::Softmax | ActivationKind::Linear => {
+                        (neuron.activation_fn)(&vec![vec![z]])[0][0]
+                    }
                 };
                 neuron.last_z = vec![vec![z]];
                 neuron.last_output = Some(vec![vec![a]]);
@@ -93,7 +85,6 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
     let TrainingSample { input, target } = sample;
     let num_layers = layers.len();
 
-    // Forward pass
     let mut layer_outputs: Vec<Matrix> = Vec::with_capacity(num_layers);
     for (layer_idx, layer) in layers.iter_mut().enumerate() {
         let prev_output = if layer_idx == 0 {
@@ -143,7 +134,6 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
             / output.len() as f64
     };
 
-    // Backward pass
     let mut error: Matrix = output
         .iter()
         .enumerate()
@@ -157,6 +147,7 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
 
     for layer_index in (0..num_layers).rev() {
         let layer = &mut layers[layer_index];
+        let layer_kind = layer.activation_kind;
         let prev_activation = if layer_index == 0 {
             input
         } else {
@@ -187,34 +178,26 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
                     .copied()
                     .unwrap_or(0.0);
 
-                let is_softmax = ptr::fn_addr_eq(
-                    neuron.activation_fn,
-                    softmax as fn(&Matrix) -> Matrix,
-                );
-                let is_relu = ptr::fn_addr_eq(
-                    neuron.activation_fn,
-                    relu as fn(&Matrix) -> Matrix,
-                );
-                let is_sigmoid = ptr::fn_addr_eq(
-                    neuron.activation_fn,
-                    sigmoid as fn(&Matrix) -> Matrix,
-                );
-
-                let deriv = if is_softmax && layer_index == num_layers - 1 {
+                let deriv = if layer_kind == ActivationKind::Softmax && layer_index == num_layers - 1 {
                     1.0
-                } else if is_relu {
-                    if z_val > 0.0 { 1.0 } else { 0.0 }
-                } else if is_sigmoid {
-                    a_val * (1.0 - a_val)
                 } else {
-                    1.0
+                    match classify_activation(neuron.activation_fn) {
+                        ActivationKind::Relu => {
+                            if z_val > 0.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        ActivationKind::Sigmoid => a_val * (1.0 - a_val),
+                        ActivationKind::Softmax | ActivationKind::Linear => 1.0,
+                    }
                 };
 
                 err_val * deriv
             })
             .collect();
 
-        // Propagate deltas to previous layer BEFORE mutating weights
         let next_error: Option<Matrix> = if layer_index > 0 {
             Some(
                 (0..prev_activation.len())
@@ -241,7 +224,6 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
             None
         };
 
-        // Update weights and biases using deltas
         for (neuron_index, neuron) in layer.neurons.iter_mut().enumerate() {
             let delta = deltas[neuron_index];
             if delta == 0.0 {
@@ -268,7 +250,6 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
     Ok((sample_loss, final_output))
 }
 
-/// Trains `layers` on a single streamed batch of samples without cloning the batch.
 pub fn train_batch(layers: &mut [Layer], batch: &[TrainingSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
     if !learning_rate.is_finite() || learning_rate > 1.0 {
         return Err(
@@ -280,10 +261,7 @@ pub fn train_batch(layers: &mut [Layer], batch: &[TrainingSample], learning_rate
         return Err("Layers cant be empty".to_string());
     }
 
-    let use_softmax_ce = {
-        let output_layer = layers.last().unwrap();
-        ptr::fn_addr_eq(output_layer.activation_fn, softmax as fn(&Matrix) -> Matrix)
-    };
+    let use_softmax_ce = layers.last().unwrap().activation_kind == ActivationKind::Softmax;
 
     let mut total_loss = 0.0;
     let mut last_output: Matrix = vec![vec![0.0]];
@@ -294,7 +272,7 @@ pub fn train_batch(layers: &mut [Layer], batch: &[TrainingSample], learning_rate
         last_output = output;
     }
 
-    Ok(BatchTrainStats {
+    return Ok(BatchTrainStats {
         total_loss,
         sample_count: batch.len(),
         last_output,
@@ -324,17 +302,11 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
     let num_layers = layers.len();
     let batch_len = batch.len();
     let scaled_lr = learning_rate / batch_len as f64;
-    let use_softmax_ce = ptr::fn_addr_eq(
-        layers.last().unwrap().activation_fn,
-        softmax as fn(&Matrix) -> Matrix,
-    );
+    let use_softmax_ce = layers.last().unwrap().activation_kind == ActivationKind::Softmax;
 
-    // 1. Parallel Layer 0 forward pass across neurons
     let n0 = layers[0].neurons.len();
     let l0_act_fn = layers[0].activation_fn;
-    let l0_is_softmax = ptr::fn_addr_eq(l0_act_fn, softmax as fn(&Matrix) -> Matrix);
-    let l0_is_relu = ptr::fn_addr_eq(l0_act_fn, relu as fn(&Matrix) -> Matrix);
-    let l0_is_sigmoid = ptr::fn_addr_eq(l0_act_fn, sigmoid as fn(&Matrix) -> Matrix);
+    let l0_kind = layers[0].activation_kind;
 
     let workers = thread::available_parallelism()
         .map(|n| n.get())
@@ -343,7 +315,6 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
         .max(1);
     let chunk_size = n0.div_ceil(workers);
 
-    // z_and_a[neuron_idx][sample_idx] = (z, a)
     let mut l0_za: Vec<Vec<(f64, f64)>> = Vec::with_capacity(n0);
     thread::scope(|s| {
         let handles: Vec<_> = layers[0]
@@ -363,14 +334,19 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
                                     for (&w, &x) in w_row.iter().zip(sample.input.iter()) {
                                         z += w * x;
                                     }
-                                    let a = if l0_is_relu {
-                                        if z > 0.0 { z } else { 0.0 }
-                                    } else if l0_is_sigmoid {
-                                        1.0 / (1.0 + (-z).exp())
-                                    } else if l0_is_softmax {
-                                        z
-                                    } else {
-                                        (l0_act_fn)(&vec![vec![z]])[0][0]
+                                    let a = match l0_kind {
+                                        ActivationKind::Relu => {
+                                            if z > 0.0 {
+                                                z
+                                            } else {
+                                                0.0
+                                            }
+                                        }
+                                        ActivationKind::Sigmoid => 1.0 / (1.0 + (-z).exp()),
+                                        ActivationKind::Softmax => z,
+                                        ActivationKind::Linear => {
+                                            (l0_act_fn)(&vec![vec![z]])[0][0]
+                                        }
                                     };
                                     (z, a)
                                 })
@@ -388,8 +364,7 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
         }
     });
 
-    // If Layer 0 itself is softmax (1-layer network), normalize per sample
-    if l0_is_softmax {
+    if l0_kind == ActivationKind::Softmax {
         for s_idx in 0..batch_len {
             let logits: Matrix = (0..n0).map(|n| vec![l0_za[n][s_idx].0]).collect();
             let probs = softmax(&logits);
@@ -399,7 +374,6 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
         }
     }
 
-    // 2. Layers 1.. forward + backward pass per sample
     let mut total_loss = 0.0;
     let mut last_output: Matrix = vec![vec![0.0]];
     let mut l0_deltas: Vec<Vec<f64>> = vec![vec![0.0; n0]; batch_len];
@@ -456,6 +430,7 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
 
         for layer_index in (1..num_layers).rev() {
             let layer = &mut layers[layer_index];
+            let layer_kind = layer.activation_kind;
             let prev_activation = if layer_index == 1 {
                 &l0_out
             } else {
@@ -486,21 +461,21 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
                         .copied()
                         .unwrap_or(0.0);
 
-                    let is_softmax =
-                        ptr::fn_addr_eq(neuron.activation_fn, softmax as fn(&Matrix) -> Matrix);
-                    let is_relu =
-                        ptr::fn_addr_eq(neuron.activation_fn, relu as fn(&Matrix) -> Matrix);
-                    let is_sigmoid =
-                        ptr::fn_addr_eq(neuron.activation_fn, sigmoid as fn(&Matrix) -> Matrix);
-
-                    let deriv = if is_softmax && layer_index == num_layers - 1 {
+                    let deriv = if layer_kind == ActivationKind::Softmax && layer_index == num_layers - 1
+                    {
                         1.0
-                    } else if is_relu {
-                        if z_val > 0.0 { 1.0 } else { 0.0 }
-                    } else if is_sigmoid {
-                        a_val * (1.0 - a_val)
                     } else {
-                        1.0
+                        match classify_activation(neuron.activation_fn) {
+                            ActivationKind::Relu => {
+                                if z_val > 0.0 {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            ActivationKind::Sigmoid => a_val * (1.0 - a_val),
+                            ActivationKind::Softmax | ActivationKind::Linear => 1.0,
+                        }
                     };
 
                     err_val * deriv
@@ -544,24 +519,28 @@ pub fn train_minibatch_flat(layers: &mut [Layer], batch: &[FlatSample], learning
             error = next_error;
         }
 
-        // Compute Layer 0 deltas for this sample
         for n in 0..n0 {
             let err_val = error.get(n).and_then(|r| r.first()).copied().unwrap_or(0.0);
             let (z_val, a_val) = l0_za[n][s_idx];
-            let deriv = if l0_is_softmax && num_layers == 1 {
+            let deriv = if l0_kind == ActivationKind::Softmax && num_layers == 1 {
                 1.0
-            } else if l0_is_relu {
-                if z_val > 0.0 { 1.0 } else { 0.0 }
-            } else if l0_is_sigmoid {
-                a_val * (1.0 - a_val)
             } else {
-                1.0
+                match l0_kind {
+                    ActivationKind::Relu => {
+                        if z_val > 0.0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    ActivationKind::Sigmoid => a_val * (1.0 - a_val),
+                    ActivationKind::Softmax | ActivationKind::Linear => 1.0,
+                }
             };
             l0_deltas[s_idx][n] = err_val * deriv;
         }
     }
 
-    // 3. Parallel Layer 0 weight & bias update once per mini-batch
     let l0_deltas_ref = &l0_deltas;
     thread::scope(|s| {
         for (chunk_idx, neuron_chunk) in layers[0].neurons.chunks_mut(chunk_size).enumerate() {
@@ -624,10 +603,7 @@ pub fn train(layers: &mut [Layer], training_data: &[TrainingSample], options: Tr
         return Err("Layers cant be empty".to_string());
     }
 
-    let use_softmax_ce = {
-        let output_layer = layers.last().unwrap();
-        ptr::fn_addr_eq(output_layer.activation_fn, softmax as fn(&Matrix) -> Matrix)
-    };
+    let use_softmax_ce = layers.last().unwrap().activation_kind == ActivationKind::Softmax;
 
     let mut last_output: Matrix = vec![vec![0.0]];
 

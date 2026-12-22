@@ -1,11 +1,7 @@
 #![allow(dead_code)]
 
-use std::ptr;
-
-use crate::core::activation::{relu, sigmoid};
 use crate::core::matrix::Matrix;
 
-/// Requests a high-performance `wgpu` adapter, device, and queue.
 pub(crate) fn request_gpu_device(label: &str) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -31,18 +27,24 @@ pub(crate) fn request_gpu_device(label: &str) -> Option<(wgpu::Adapter, wgpu::De
     Some((adapter, device, queue))
 }
 
-/// Maps an activation function pointer to the GPU shader `act_kind` enum (`0=relu, 1=sigmoid, 2=other`).
 pub(crate) fn activation_kind(activation_fn: fn(&Matrix) -> Matrix) -> u32 {
-    if ptr::fn_addr_eq(activation_fn, relu as fn(&Matrix) -> Matrix) {
+    let probe = vec![vec![-2.0_f64], vec![0.0_f64], vec![2.0_f64]];
+    let out = activation_fn(&probe);
+    if out.len() == 3 && out[0][0] == 0.0 && out[1][0] == 0.0 && (out[2][0] - 2.0).abs() < 1e-9 {
         0
-    } else if ptr::fn_addr_eq(activation_fn, sigmoid as fn(&Matrix) -> Matrix) {
+    } else if out.len() == 3
+        && out[0][0] > 0.0
+        && out[0][0] < 0.2
+        && (out[1][0] - 0.5).abs() < 1e-9
+        && out[2][0] > 0.8
+        && out[2][0] < 1.0
+    {
         1
     } else {
         2
     }
 }
 
-/// Creates a compute-stage `BindGroupLayoutEntry` for a buffer binding.
 pub(crate) fn buffer_bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -57,7 +59,7 @@ pub(crate) fn buffer_bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgp
 }
 
 /// Copies `byte_len` bytes from `src` to `staging` and maps them back to CPU as `Vec<f32>`.
-pub(crate) fn read_buffer_f32(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, staging: &wgpu::Buffer, byte_len: u64, label: &str) -> Vec<f32> {
+pub(crate) fn read_buffer_f32(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, staging: &wgpu::Buffer, byte_len: u64, label: &str ) -> Vec<f32> {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some(label),
     });

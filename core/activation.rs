@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 use crate::core::matrix::Matrix;
 
+pub type ActivationFn = fn(matrix: &Matrix) -> Matrix;
+
 pub fn relu_raw(value: f64) -> f64 {
     return value.max(0.0);
 }
@@ -62,4 +64,43 @@ pub fn softmax(matrix: &Matrix) -> Matrix {
     let sum_exp: f64 = exps.iter().sum();
     let safe_sum: f64 = if sum_exp <= 0.0 { 1.0 } else { sum_exp };
     return exps.iter().map(|&e| vec![e / safe_sum]).collect();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationKind {
+    Relu,
+    Sigmoid,
+    Softmax,
+    Linear,
+}
+
+pub(crate) fn classify_activation(activation_fn: ActivationFn) -> ActivationKind {
+    let probe = vec![vec![-2.0_f64], vec![0.0_f64], vec![2.0_f64]];
+    let out = activation_fn(&probe);
+    if out.len() == 3 && out[0][0] == 0.0 && out[1][0] == 0.0 && (out[2][0] - 2.0).abs() < 1e-9 {
+        return ActivationKind::Relu;
+    }
+    if out.len() == 3
+        && out[0][0] > 0.0
+        && out[0][0] < 0.2
+        && (out[1][0] - 0.5).abs() < 1e-9
+        && out[2][0] > 0.8
+        && out[2][0] < 1.0
+    {
+        return ActivationKind::Sigmoid;
+    }
+
+    let softmax_probe = vec![vec![1.0_f64], vec![2.0_f64], vec![3.0_f64]];
+    let sm_out = softmax(&softmax_probe);
+    let cand_out = activation_fn(&softmax_probe);
+    if sm_out.len() == cand_out.len()
+        && sm_out
+            .iter()
+            .zip(cand_out.iter())
+            .all(|(a, b)| a.len() == b.len() && (a[0] - b[0]).abs() < 1e-9)
+    {
+        return ActivationKind::Softmax;
+    }
+
+    return ActivationKind::Linear
 }

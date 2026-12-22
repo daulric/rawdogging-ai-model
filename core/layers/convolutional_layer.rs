@@ -1,9 +1,8 @@
 #![allow(dead_code)]
 
-use std::{ptr};
-use crate::core::activation::{ relu, sigmoid };
+use crate::core::activation::{relu, classify_activation, ActivationKind, ActivationFn };
 use crate::core::matrix::Matrix;
-use crate::core::neuron::{ ActivationFn, Neuron };
+use crate::core::neuron::Neuron;
 
 pub type Tensor3D = Vec<Matrix>;
 
@@ -14,6 +13,7 @@ pub struct Conv2DLayer {
     pub(crate) stride: usize,
     pub(crate) padding: usize,
     pub(crate) activation_fn: ActivationFn,
+    pub(crate) activation_kind: ActivationKind,
     pub(crate) last_input: Option<Tensor3D>,
 
     pub(crate) last_zs: Tensor3D,
@@ -27,12 +27,12 @@ impl Conv2DLayer {
         }
 
         let activate_fn = activation_fn.unwrap_or(relu);
+        let activation_kind = classify_activation(activate_fn);
         let patch_size = in_channels * kernel_size * kernel_size;
 
         let filters = (0..num_of_filters)
             .map(|_| Neuron::new(patch_size, Some(activate_fn)))
             .collect::<Result<Vec<Neuron>, _>>()?;
-
 
         return Ok(Self {
             filters,
@@ -41,18 +41,19 @@ impl Conv2DLayer {
             stride,
             padding,
             activation_fn: activate_fn,
+            activation_kind,
             last_input: None,
             last_zs: Vec::new(),
             last_outputs: Vec::new(),
-        });
+        })
     }
 
     pub fn in_channels(&self) -> usize {
-        return self.in_channels;
+        return self.in_channels
     }
 
     pub fn num_filters(&self) -> usize {
-        return self.filters.len();
+        return self.filters.len()
     }
 
     fn pad_input(&self, inputs: &Tensor3D) -> Tensor3D {
@@ -76,7 +77,7 @@ impl Conv2DLayer {
             }
         }
 
-        return padded;
+        return padded
     }
 
     fn extract_patch(&self, padded: &Tensor3D, start_y: usize, start_x: usize) -> Matrix {
@@ -90,7 +91,7 @@ impl Conv2DLayer {
             }
         }
 
-        return patch;
+        patch
     }
 
     pub fn activate(&mut self, inputs: &Tensor3D) -> Result<Tensor3D, &'static str> {
@@ -101,14 +102,15 @@ impl Conv2DLayer {
         let in_h = inputs[0].len();
         let in_w = inputs[0][0].len();
 
-        if inputs.iter().any(|ch| {
-            ch.len() != in_h || ch.iter().any(|row| row.len() != in_w) 
-        }) {
+        if inputs
+            .iter()
+            .any(|ch| ch.len() != in_h || ch.iter().any(|row| row.len() != in_w))
+        {
             return Err("inputs channels must have matching height and width shapes that are not jagged");
         }
 
         self.last_input = Some(inputs.clone());
-        
+
         let padded = self.pad_input(inputs);
         let padded_h = padded[0].len();
         let padded_w = padded[0][0].len();
@@ -125,7 +127,6 @@ impl Conv2DLayer {
         let mut zs = vec![vec![vec![0.0; out_w]; out_h]; num_filters];
         let mut output = vec![vec![vec![0.0; out_w]; out_h]; num_filters];
 
-        //gliding patch into the neuron;
         for oy in 0..out_h {
             for ox in 0..out_w {
                 let start_y = oy * self.stride;
@@ -143,11 +144,15 @@ impl Conv2DLayer {
 
         self.last_zs = zs;
         self.last_outputs = output.clone();
-        return Ok(output);
+        Ok(output)
     }
 
     pub fn backward(&mut self, d_out: &Tensor3D, learning_rate: f64) -> Result<Tensor3D, &'static str> {
-        let input = self.last_input.as_ref().ok_or("you must activate before calling the backward function")?;
+        let input = self
+            .last_input
+            .as_ref()
+            .ok_or("you must activate before calling the backward function")?;
+
         let padded = self.pad_input(input);
         let in_h = input[0].len();
         let in_w = input[0][0].len();
@@ -159,18 +164,15 @@ impl Conv2DLayer {
         let out_h = self.last_zs[0].len();
         let out_w = self.last_zs[0][0].len();
 
-        if d_out.len() != num_filters || 
-            d_out.iter().any(|ch| {
-                ch.len() != out_h || ch.iter().any(|row| row.len() != out_w)
-            })
+        if d_out.len() != num_filters
+            || d_out
+                .iter()
+                .any(|ch| ch.len() != out_h || ch.iter().any(|row| row.len() != out_w))
         {
             return Err("Output Dimensions should match num_filters, out_h, out_w from the last activation");
         }
 
-        let is_relu = ptr::fn_addr_eq(self.activation_fn, relu as ActivationFn);
-        let is_sigmoid = ptr::fn_addr_eq(self.activation_fn, sigmoid as ActivationFn);
         let patch_size = self.in_channels * self.kernel_size * self.kernel_size;
-
         let mut d_padded = vec![vec![vec![0.0; padded_w]; padded_h]; self.in_channels];
 
         for f_idx in 0..num_filters {
@@ -185,14 +187,19 @@ impl Conv2DLayer {
                     let z_val = self.last_zs[f_idx][oy][ox];
                     let a_val = self.last_outputs[f_idx][oy][ox];
 
-                    let derivitive = if is_relu {
-                        if z_val > 0.0 { 1.0 } else { 0.0 }
-                    } else if is_sigmoid {
-                        a_val * (1.0 - a_val)
-                    } else { 1.0 };
+                    let derivative = match self.activation_kind {
+                        ActivationKind::Relu => {
+                            if z_val > 0.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        ActivationKind::Sigmoid => a_val * (1.0 - a_val),
+                        ActivationKind::Softmax | ActivationKind::Linear => 1.0,
+                    };
 
-                    let delta = err_val * derivitive;
-
+                    let delta = err_val * derivative;
                     if delta == 0.0 {
                         continue;
                     }
@@ -225,7 +232,6 @@ impl Conv2DLayer {
             }
         }
 
-        //removing padding to match the original input shape;
         let mut d_input = vec![vec![vec![0.0; in_w]; in_h]; self.in_channels];
 
         for c in 0..self.in_channels {
@@ -236,17 +242,14 @@ impl Conv2DLayer {
             }
         }
 
-        return Ok(d_input);
+        Ok(d_input)
     }
 
     pub fn flatten(feature_maps: &Tensor3D) -> Matrix {
-        return feature_maps
+        feature_maps
             .iter()
-            .flat_map(|f| {
-                f.iter()
-                .flat_map(|row| row.iter().map(|&val| vec![val]))
-            })
-            .collect();
+            .flat_map(|f| f.iter().flat_map(|row| row.iter().map(|&val| vec![val])))
+            .collect()
     }
 
     pub fn unflatten(flat_grad: &Matrix, channels: usize, height: usize, width: usize) -> Tensor3D {
@@ -262,7 +265,6 @@ impl Conv2DLayer {
             }
         }
 
-        return tensor;
+        return tensor
     }
-    
 }

@@ -1,50 +1,50 @@
 #![allow(dead_code)]
-use rand::Rng;
-use crate::core::matrix::Matrix;
-use crate::core::activation::relu;
 
-pub type ActivationFn = fn(matrix: &Matrix) -> Matrix;
+use rand::Rng;
+
+use crate::core::activation::relu;
+use crate::core::activation::{classify_activation, ActivationKind, ActivationFn};
+use crate::core::matrix::Matrix;
 
 pub struct Neuron {
     pub(crate) weights: Matrix,
     pub(crate) bias: f64,
     pub(crate) activation_fn: ActivationFn,
     pub(crate) last_z: Matrix,
-    pub(crate) last_output: Option<Matrix>
+    pub(crate) last_output: Option<Matrix>,
 }
 
 impl Neuron {
     pub fn new(size: usize, activation_fn: Option<ActivationFn>) -> Result<Self, &'static str> {
-        if size <= 0 {
+        if size == 0 {
             return Err("Neuron input size must be greater than 0.");
         }
 
         let activate_fn = activation_fn.unwrap_or(relu);
-        
-        let scale = if std::ptr::fn_addr_eq(activate_fn, relu as ActivationFn) {
-            (2.0 / size as f64).sqrt()
-        } else {
-            1.0 / (size as f64).sqrt()
+        let scale = match classify_activation(activate_fn) {
+            ActivationKind::Relu => (2.0 / size as f64).sqrt(),
+            _ => 1.0 / (size as f64).sqrt(),
         };
+
         let mut rng = rand::rng();
 
-        let row = (0..size).map(
-            |_| rng.random_range(-1.0..1.0) * scale
-        ).collect();
+        let row = (0..size)
+            .map(|_| rng.random_range(-1.0..1.0) * scale)
+            .collect();
 
-        Ok(Self { 
+        return Ok(Self {
             weights: vec![row],
             bias: 0.0,
             activation_fn: activate_fn,
             last_z: vec![vec![0.0]],
-            last_output: None
+            last_output: None,
         })
     }
 
     // set the bias manually
     pub fn set_bias(&mut self, bias: f64) -> Result<(), &'static str> {
         self.bias = bias;
-        return Ok(());
+        return Ok(())
     }
 
     // set the weights manually
@@ -54,7 +54,7 @@ impl Neuron {
         }
 
         self.weights = weights;
-        return Ok(());
+        return Ok(())
     }
 
     pub fn activate(&mut self, inputs: &Matrix) -> Matrix {
@@ -67,10 +67,10 @@ impl Neuron {
         }
 
         self.last_z = vec![vec![z]];
-        
+
         let output = (self.activation_fn)(&self.last_z);
         self.last_output = Some(output.clone());
-        
-        return output;
+
+        output
     }
 }
