@@ -4,7 +4,7 @@ use std::ptr;
 use std::thread;
 
 use crate::core::activation::{relu, sigmoid, softmax};
-use crate::core::layer::Layer;
+use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::run::types::{
     BatchTrainStats, FlatSample, MatrixShape, TestResult, TrainOptions, TrainResult,

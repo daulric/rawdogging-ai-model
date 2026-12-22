@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::core::layers::conv2d_layer::Tensor3D;
+use crate::core::layers::convolutional_layer::Tensor3D;
 use crate::core::matrix::Matrix;
 
 #[derive(Debug, serde::Serialize)]

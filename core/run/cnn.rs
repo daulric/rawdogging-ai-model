@@ -3,8 +3,8 @@
 use std::ptr;
 
 use crate::core::activation::{relu, sigmoid, softmax};
-use crate::core::layer::Layer;
-use crate::core::layers::conv2d_layer::{Conv2DLayer, Tensor3D};
+use crate::core::layers::dense_layer::Layer;
+use crate::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use crate::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
 use crate::core::matrix::Matrix;
 use crate::core::run::types::{

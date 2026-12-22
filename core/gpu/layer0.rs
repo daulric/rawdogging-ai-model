@@ -9,7 +9,7 @@ use crate::core::gpu::helpers::{
     activation_kind, buffer_bgl_entry, read_buffer_f32, request_gpu_device,
 };
 use crate::core::gpu::shaders::{GpuParams, SHADER_SRC};
-use crate::core::layer::Layer;
+use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::run::{BatchTrainStats, FlatSample};
 

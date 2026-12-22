@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::core::layer::Layer;
+use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::run::types::TrainingSample;
 use crate::core::run::utils::sample_with_temperature;

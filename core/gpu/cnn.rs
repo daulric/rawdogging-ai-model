@@ -9,8 +9,8 @@ use crate::core::gpu::helpers::{
     activation_kind, buffer_bgl_entry, read_buffer_f32, request_gpu_device,
 };
 use crate::core::gpu::shaders::{ConvGpuParams, PoolGpuParams, CONV_SHADER_SRC, POOL_SHADER_SRC};
-use crate::core::layer::Layer;
-use crate::core::layers::conv2d_layer::{Conv2DLayer, Tensor3D};
+use crate::core::layers::dense_layer::Layer;
+use crate::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use crate::core::layers::pooling_layer::MaxPool2DLayer;
 use crate::core::matrix::Matrix;
 use crate::core::run::{BatchTrainStats, ImageSample};

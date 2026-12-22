@@ -2,7 +2,7 @@
 
 use rand::Rng;
 
-use crate::core::layer::Layer;
+use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::run::types::{
     LayerParams, LiteNeuron, Parameters, SerializedLayer, SplitDataset, TrainingSample,

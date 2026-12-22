@@ -1,2 +1,3 @@
-pub mod conv2d_layer;
+pub mod convolutional_layer;
 pub mod pooling_layer;
+pub mod dense_layer;

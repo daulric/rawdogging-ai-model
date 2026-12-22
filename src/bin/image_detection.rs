@@ -10,8 +10,8 @@ use rand::Rng;
 use rawdogging_ai_model::aggregation::get_data_set::save_to_file;
 use rawdogging_ai_model::core::activation::{relu, softmax};
 use rawdogging_ai_model::core::gpu::GpuCnnTrainer;
-use rawdogging_ai_model::core::layer::Layer;
-use rawdogging_ai_model::core::layers::conv2d_layer::{Conv2DLayer, Tensor3D};
+use rawdogging_ai_model::core::layers::dense_layer::Layer;
+use rawdogging_ai_model::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use rawdogging_ai_model::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
 use rawdogging_ai_model::core::run::{
     count_cnn_parameters, export_cnn_weights, forward_cnn_pooled, train_cnn_batch_pooled,
@@ -264,7 +264,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut gap = Some(GlobalAvgPool2D::new());
 
     let mut dense_layers = vec![
-        Layer::new(64, 128, Some(relu))?,
         Layer::new(num_classes, 64, Some(softmax))?,
     ];
 

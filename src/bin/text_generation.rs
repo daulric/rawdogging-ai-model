@@ -1,6 +1,6 @@
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, get_text_to_arr, save_to_file};
 use rawdogging_ai_model::core::activation::{relu, softmax};
-use rawdogging_ai_model::core::layer::Layer;
+use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::run::{
     build_text_samples, generate_self_text, split, train, SplitDataset, TrainOptions, VOCAB,
     WINDOW_SIZE,

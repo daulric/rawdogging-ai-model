@@ -1,5 +1,5 @@
 use rawdogging_ai_model::core::activation::{relu, sigmoid};
-use rawdogging_ai_model::core::layer::Layer;
+use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::matrix::Matrix;
 use rawdogging_ai_model::core::run::{split, test, train, SplitDataset, TrainOptions, TrainingSample};
 
