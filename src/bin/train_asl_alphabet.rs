@@ -10,7 +10,7 @@ use rawdogging_ai_model::core::gpu::GpuCnnTrainer;
 use rawdogging_ai_model::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
-use rawdogging_ai_model::core::run::{export_cnn_weights, forward_cnn_pooled, ImageSample};
+use rawdogging_ai_model::core::run::{export_cnn_weights, forward_cnn_pooled, train_cnn_batch_gpu, ImageSample};
 
 const SIDE: u32 = 64;
 const BATCH_SIZE: usize = 16;
@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
             });
             if samples.is_empty() { continue; }
-            let stats = gpu.as_ref().unwrap().train_minibatch(&mut dense, &samples, 0.01)?;
+            let stats = train_cnn_batch_gpu(gpu.as_ref().unwrap(), &mut dense, &samples, 0.01)?;
             loss += stats.total_loss;
             seen += stats.sample_count;
         }
