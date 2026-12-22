@@ -134,10 +134,6 @@ impl GpuCnnTrainer {
         let (adapter, device, queue) = request_gpu_device("rawdogging-cnn-full-gpu")?;
         let limits = adapter.limits();
         let info = adapter.get_info();
-        println!(
-            "Using GPU 100% (Conv2D + Pool + GAP + Dense + SoftmaxCE): {} ({:?}) [f32]",
-            info.name, info.backend
-        );
 
         let conv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("conv2d_compute_shader"),
@@ -276,6 +272,7 @@ impl GpuCnnTrainer {
         if inputs_bytes > limits.max_storage_buffer_binding_size as u64
             || inputs_bytes > limits.max_buffer_size
         {
+            eprintln!("GPU CNN setup rejected: input buffer requires {inputs_bytes} bytes, adapter limits are {} bytes per storage binding and {} bytes per buffer.", limits.max_storage_buffer_binding_size, limits.max_buffer_size);
             return None;
         }
         let inputs_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -293,11 +290,13 @@ impl GpuCnnTrainer {
 
         for (idx, conv) in conv_layers.iter().enumerate() {
             if conv.in_channels != cur_c {
+                eprintln!("GPU CNN setup rejected: convolution layer {idx} expects {} input channels, previous layer produces {cur_c}.", conv.in_channels);
                 return None;
             }
             let padded_h = cur_h + 2 * conv.padding;
             let padded_w = cur_w + 2 * conv.padding;
             if padded_h < conv.kernel_size || padded_w < conv.kernel_size {
+                eprintln!("GPU CNN setup rejected: convolution layer {idx} kernel {} exceeds its padded input {}x{}.", conv.kernel_size, padded_h, padded_w);
                 return None;
             }
             let out_h = (padded_h - conv.kernel_size) / conv.stride + 1;
@@ -313,6 +312,7 @@ impl GpuCnnTrainer {
                 || weights_bytes > limits.max_storage_buffer_binding_size as u64
                 || weights_bytes > limits.max_buffer_size
             {
+                eprintln!("GPU CNN setup rejected: convolution layer {idx} buffers require up to {out_bytes} bytes for activations and {weights_bytes} bytes for weights; adapter limits are {} bytes per storage binding and {} bytes per buffer.", limits.max_storage_buffer_binding_size, limits.max_buffer_size);
                 return None;
             }
 
@@ -420,6 +420,7 @@ impl GpuCnnTrainer {
 
             let pool_state = if let Some(Some(pool)) = pool_layers.get(idx) {
                 if cur_h < pool.pool_size || cur_w < pool.pool_size {
+                    eprintln!("GPU CNN setup rejected: pooling layer {idx} window {} exceeds its input {}x{}.", pool.pool_size, cur_h, cur_w);
                     return None;
                 }
                 let pool_out_h = (cur_h - pool.pool_size) / pool.stride + 1;
@@ -647,6 +648,7 @@ impl GpuCnnTrainer {
                 .map(|r| r.len())
                 .unwrap_or(0);
             if in_features != expected_in || out_features == 0 {
+                eprintln!("GPU CNN setup rejected: dense layer {d_idx} has {out_features} outputs and expects {in_features} inputs, but the previous stage produces {expected_in}.");
                 return None;
             }
 
@@ -771,6 +773,11 @@ impl GpuCnnTrainer {
             });
             expected_in = out_features;
         }
+
+        println!(
+            "Using GPU 100% (Conv2D + Pool + GAP + Dense + SoftmaxCE): {} ({:?}) [f32]",
+            info.name, info.backend
+        );
 
         Some(Self {
             device,
