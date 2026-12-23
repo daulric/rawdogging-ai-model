@@ -13,40 +13,52 @@
     .camera{position:relative;max-width:640px;margin:16px auto 0;background:#020617;border-radius:12px;overflow:hidden;aspect-ratio:4/3;display:grid;place-items:center}
     video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}#overlay{position:absolute;inset:auto 0 0;text-align:center;padding:22px;background:linear-gradient(transparent,#020617dd);font-size:clamp(18px,4vw,30px);font-weight:700}
     #letter{font-size:clamp(64px,16vw,120px);line-height:1;color:#7dd3fc}#confidence{font-size:16px;color:#cbd5e1}
+    #handGuide{position:absolute;left:50%;top:43%;width:min(58%,280px);height:68%;transform:translate(-50%,-50%);border:3px dashed #7dd3fc;border-radius:24px;box-shadow:0 0 0 999px #02061733;pointer-events:none}
+    #handGuideLabel{position:absolute;top:8%;left:50%;transform:translateX(-50%);padding:7px 12px;border-radius:999px;background:#020617cc;color:#e0f2fe;font-size:14px;font-weight:700;white-space:nowrap}
   </style>
 </head>
 <body><main>
   <h1>ASL Alphabet Camera</h1>
-  <p class="muted">Load the trained model, allow camera access, and hold one letter sign in view.</p>
+  <p class="muted">Load the trained model and labels, start the camera, then capture a frame to get one prediction.</p>
   <section class="card">
     <h2>1. Upload trained weights</h2>
-    <p class="muted">Select <code>out/asl_alphabet.json</code> produced by <code>train_asl_alphabet</code>.</p>
-    <div class="row"><input id="weights" type="file" accept="application/json,.json"><button id="cameraBtn" disabled>Start camera</button><button id="stopBtn" disabled>Stop</button></div>
+    <p class="muted">Select <code>out/asl_weights.json</code> and <code>out/asl_labels.json</code> produced by <code>train_asl_alphabet</code>.</p>
+    <div class="row"><input id="weights" type="file" accept="application/json,.json" aria-label="Model weights"><input id="labels" type="file" accept="application/json,.json" aria-label="Class labels"><button id="cameraBtn" disabled>Start camera</button><button id="stopBtn" disabled>Stop</button></div>
     <div id="status" class="status">Waiting for model weights.</div>
   </section>
   <section class="card">
-    <h2>2. Sign a letter</h2>
+    <h2>2. Capture a sign</h2>
     <p class="muted">The model predicts static frames. ASL letters J and Z normally include movement, so a single frame cannot capture their full signs.</p>
-    <div class="camera"><video id="video" autoplay muted playsinline></video><div id="overlay"><div id="letter">—</div><div id="confidence">Camera is off</div></div></div>
+    <div class="row" style="justify-content:center"><button id="captureBtn" disabled>Capture &amp; predict</button></div>
+    <div class="camera"><video id="video" autoplay muted playsinline></video><div id="handGuide"><span id="handGuideLabel">Waiting for camera</span></div><div id="overlay"><div id="letter">—</div><div id="confidence">Camera is off</div></div></div>
   </section>
 </main>
-<canvas id="canvas" width="64" height="64" hidden></canvas>
+<canvas id="canvas" width="128" height="128" hidden></canvas>
 <script>
-const LETTERS="ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
 const video=document.querySelector("#video"), canvas=document.querySelector("#canvas"), ctx=canvas.getContext("2d",{willReadFrequently:true});
-const statusEl=document.querySelector("#status"), letterEl=document.querySelector("#letter"), confEl=document.querySelector("#confidence");
-let model=null, stream=null, timer=null, busy=false;
+const statusEl=document.querySelector("#status"), letterEl=document.querySelector("#letter"), confEl=document.querySelector("#confidence"), handGuideLabel=document.querySelector("#handGuideLabel");
+let model=null, labels=null, stream=null, busy=false;
 
-document.querySelector("#weights").addEventListener("change",async e=>{
-  const file=e.target.files?.[0]; if(!file)return;
-  try{model=validate(JSON.parse(await file.text()));statusEl.textContent=`Loaded ${model.conv.length} convolution layers and ${model.dense.at(-1).neurons.length} outputs from ${file.name}.`;statusEl.style.color="#34d399";document.querySelector("#cameraBtn").disabled=false;}
-  catch(err){model=null;statusEl.textContent=`Could not load weights: ${err.message}`;statusEl.style.color="#f87171";document.querySelector("#cameraBtn").disabled=true;}
-});
-function validate(raw){
+async function loadFiles(){
+  const weightsFile=document.querySelector("#weights").files?.[0], labelsFile=document.querySelector("#labels").files?.[0];
+  if(!weightsFile||!labelsFile){model=null;document.querySelector("#cameraBtn").disabled=true;statusEl.textContent="Select both model weights and class labels.";return;}
+  try{
+    const [raw,labelData]=await Promise.all([weightsFile.text(),labelsFile.text()]);
+    const nextLabels=JSON.parse(labelData);
+    if(!Array.isArray(nextLabels)||!nextLabels.length||nextLabels.some(label=>typeof label!=="string"))throw Error("Labels must be a JSON array of class names.");
+    const nextModel=validate(JSON.parse(raw),nextLabels.length);
+    labels=nextLabels;model=nextModel;
+    statusEl.textContent=`Loaded ${model.conv.length} convolution layers and ${labels.length} classes from ${weightsFile.name} and ${labelsFile.name}.`;
+    statusEl.style.color="#34d399";document.querySelector("#cameraBtn").disabled=false;
+  }catch(err){model=null;labels=null;statusEl.textContent=`Could not load model: ${err.message}`;statusEl.style.color="#f87171";document.querySelector("#cameraBtn").disabled=true;}
+}
+document.querySelector("#weights").addEventListener("change",loadFiles);
+document.querySelector("#labels").addEventListener("change",loadFiles);
+function validate(raw,labelCount){
   const conv=(raw.conv_layers??raw.convLayers??[]).slice().sort((a,b)=>(a.layer_index??0)-(b.layer_index??0));
   const dense=(raw.dense_layers??raw.denseLayers??[]).slice().sort((a,b)=>(a.layer_index??0)-(b.layer_index??0));
   if(!conv.length||!dense.length)throw Error("Expected exported CNN weights.");
-  if(dense.at(-1).neurons?.length!==26)throw Error(`Expected 26 output classes (A-Z), got ${dense.at(-1).neurons?.length??0}.`);
+  if(dense.at(-1).neurons?.length!==labelCount)throw Error(`Weights have ${dense.at(-1).neurons?.length??0} outputs, but labels have ${labelCount} classes.`);
   if(conv[0].in_channels!==3)throw Error("This page expects the trainer's 3-channel RGB model.");
   return {conv,dense};
 }
@@ -59,17 +71,17 @@ function maxPool(tensor,h,w){const oh=Math.floor(h/2),ow=Math.floor(w/2);return 
 function infer(){
   if(!model||video.readyState<2||busy)return;busy=true;
   try{
-    ctx.save();ctx.translate(64,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,64,64);ctx.restore();
-    const rgba=ctx.getImageData(0,0,64,64).data;let tensor=[new Float32Array(4096),new Float32Array(4096),new Float32Array(4096)];
-    for(let i=0;i<4096;i++){tensor[0][i]=rgba[i*4]/255;tensor[1][i]=rgba[i*4+1]/255;tensor[2][i]=rgba[i*4+2]/255;}
-    let h=64,w=64;for(const conv of model.conv){tensor=convForward(tensor,h,w,conv);h=Math.floor((h+2*conv.padding-conv.kernel_size)/conv.stride)+1;w=Math.floor((w+2*conv.padding-conv.kernel_size)/conv.stride)+1;const p=maxPool(tensor,h,w);tensor=p.tensor;h=p.h;w=p.w;}
+    ctx.save();ctx.translate(128,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,128,128);ctx.restore();
+    const rgba=ctx.getImageData(0,0,128,128).data;let tensor=[new Float32Array(16384),new Float32Array(16384),new Float32Array(16384)];
+    for(let i=0;i<16384;i++){tensor[0][i]=(rgba[i*4]/255-0.5)*4;tensor[1][i]=(rgba[i*4+1]/255-0.5)*4;tensor[2][i]=(rgba[i*4+2]/255-0.5)*4;}
+    let h=128,w=128;for(const conv of model.conv){tensor=convForward(tensor,h,w,conv);h=Math.floor((h+2*conv.padding-conv.kernel_size)/conv.stride)+1;w=Math.floor((w+2*conv.padding-conv.kernel_size)/conv.stride)+1;const p=maxPool(tensor,h,w);tensor=p.tensor;h=p.h;w=p.w;}
     let values=Float32Array.from(tensor,p=>p.reduce((a,b)=>a+b,0)/(h*w));
     for(let i=0;i<model.dense.length;i++){const layer=model.dense[i],z=layer.neurons.map(n=>n.bias+n.weights.reduce((s,v,j)=>s+v*(values[j]??0),0));values=i===model.dense.length-1?softmax(z):Float32Array.from(z,v=>Math.max(0,v));}
     let best=0;for(let i=1;i<values.length;i++)if(values[i]>values[best])best=i;
-    letterEl.textContent=LETTERS[best];confEl.textContent=`${(values[best]*100).toFixed(1)}% confidence`;
+    letterEl.textContent=labels[best];confEl.textContent=`${(values[best]*100).toFixed(1)}% confidence`;handGuideLabel.textContent="Hold hand inside the box";
   }catch(err){statusEl.textContent=`Inference error: ${err.message}`;statusEl.style.color="#f87171";stopCamera();}finally{busy=false;}
 }
-async function startCamera(){try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"},audio:false});video.srcObject=stream;await video.play();document.querySelector("#cameraBtn").disabled=true;document.querySelector("#stopBtn").disabled=false;confEl.textContent="Detecting…";timer=setInterval(infer,180);}catch(err){statusEl.textContent=`Camera unavailable: ${err.message}. Use HTTPS or localhost and allow camera access.`;statusEl.style.color="#f87171";}}
-function stopCamera(){if(timer)clearInterval(timer);timer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;document.querySelector("#cameraBtn").disabled=!model;document.querySelector("#stopBtn").disabled=true;letterEl.textContent="—";confEl.textContent="Camera is off";}
-document.querySelector("#cameraBtn").addEventListener("click",startCamera);document.querySelector("#stopBtn").addEventListener("click",stopCamera);
+async function startCamera(){try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"},audio:false});video.srcObject=stream;await video.play();document.querySelector("#cameraBtn").disabled=true;document.querySelector("#stopBtn").disabled=false;document.querySelector("#captureBtn").disabled=false;letterEl.textContent="—";confEl.textContent="Ready to capture";handGuideLabel.textContent="Place hand inside the box";}catch(err){statusEl.textContent=`Camera unavailable: ${err.message}. Use HTTPS or localhost and allow camera access.`;statusEl.style.color="#f87171";}}
+function stopCamera(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;document.querySelector("#cameraBtn").disabled=!model;document.querySelector("#stopBtn").disabled=true;document.querySelector("#captureBtn").disabled=true;letterEl.textContent="—";confEl.textContent="Camera is off";handGuideLabel.textContent="Waiting for camera";}
+document.querySelector("#cameraBtn").addEventListener("click",startCamera);document.querySelector("#stopBtn").addEventListener("click",stopCamera);document.querySelector("#captureBtn").addEventListener("click",()=>{if(!busy)infer();});
 </script></body></html>
