@@ -340,6 +340,7 @@ pub fn train_cnn_batch_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut
     }
 
     let use_softmax_ce = dense_layers.last().unwrap().activation_kind == ActivationKind::Softmax;
+    let per_sample_learning_rate = learning_rate / batch.len() as f64;
 
     let mut total_loss = 0.0;
     let mut last_output: Matrix = vec![vec![0.0]];
@@ -351,7 +352,7 @@ pub fn train_cnn_batch_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut
             gap.as_deref_mut(),
             dense_layers,
             sample,
-            learning_rate,
+            per_sample_learning_rate,
             use_softmax_ce,
         )?;
         total_loss += sample_loss;

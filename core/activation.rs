@@ -52,9 +52,11 @@ pub fn sigmoid_derivative(activated_output: &Matrix) -> Matrix {
 
 // f(x) = e^x while e = 2.718
 pub fn softmax(matrix: &Matrix) -> Matrix {
-    let flat: Vec<f64> = matrix.iter()
-        .map(|row| row.get(0).copied().unwrap_or(0.0) )
-        .collect();
+    let flat: Vec<f64> = matrix.iter().flat_map(|row| row.iter().copied()).collect();
+
+    if flat.is_empty() {
+        return matrix.iter().map(|row| vec![0.0; row.len()]).collect();
+    }
 
     let max_val = flat.iter()
         .copied()
@@ -63,7 +65,11 @@ pub fn softmax(matrix: &Matrix) -> Matrix {
     let exps: Vec<f64> = flat.iter().map(|&value| (value - max_val).exp()).collect();
     let sum_exp: f64 = exps.iter().sum();
     let safe_sum: f64 = if sum_exp <= 0.0 { 1.0 } else { sum_exp };
-    return exps.iter().map(|&e| vec![e / safe_sum]).collect();
+    let mut probabilities = exps.into_iter().map(|e| e / safe_sum);
+    matrix
+        .iter()
+        .map(|row| (0..row.len()).map(|_| probabilities.next().unwrap()).collect())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +81,10 @@ pub(crate) enum ActivationKind {
 }
 
 pub(crate) fn classify_activation(activation_fn: ActivationFn) -> ActivationKind {
+    if std::ptr::fn_addr_eq(activation_fn, softmax as ActivationFn) {
+        return ActivationKind::Softmax;
+    }
+
     let probe = vec![vec![-2.0_f64], vec![0.0_f64], vec![2.0_f64]];
     let out = activation_fn(&probe);
     if out.len() == 3 && out[0][0] == 0.0 && out[1][0] == 0.0 && (out[2][0] - 2.0).abs() < 1e-9 {
@@ -91,13 +101,13 @@ pub(crate) fn classify_activation(activation_fn: ActivationFn) -> ActivationKind
     }
 
     let softmax_probe = vec![vec![1.0_f64], vec![2.0_f64], vec![3.0_f64]];
-    let sm_out = softmax(&softmax_probe);
-    let cand_out = activation_fn(&softmax_probe);
-    if sm_out.len() == cand_out.len()
-        && sm_out
-            .iter()
-            .zip(cand_out.iter())
-            .all(|(a, b)| a.len() == b.len() && (a[0] - b[0]).abs() < 1e-9)
+    let expected = softmax(&softmax_probe);
+    let candidate = activation_fn(&softmax_probe);
+    if expected.len() == candidate.len()
+        && expected.iter().zip(candidate.iter()).all(|(a, b)| {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-9)
+        })
     {
         return ActivationKind::Softmax;
     }
