@@ -14,7 +14,7 @@ use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use rawdogging_ai_model::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
 use rawdogging_ai_model::core::run::{
-    count_cnn_parameters, export_cnn_weights, forward_cnn_pooled, train_cnn_batch_pooled,
+    cnn, count_cnn_parameters, export_cnn_weights, forward_cnn_pooled,
     ImageSample,
 };
 
@@ -330,13 +330,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stats = if let Some(gpu) = &gpu_trainer {
                 gpu.train_minibatch_full_gpu(&batch_samples, learning_rate)?
             } else {
-                train_cnn_batch_pooled(
+                cnn::train(
                     &mut conv_layers,
                     &mut pool_layers,
                     gap.as_mut(),
                     &mut dense_layers,
                     &batch_samples,
                     learning_rate,
+                    None,
                 )?
             };
             epoch_loss += stats.total_loss;

@@ -2,7 +2,7 @@ use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, get_text_
 use rawdogging_ai_model::core::activation::{relu, softmax};
 use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::run::{
-    build_text_samples, generate_self_text, split, train, SplitDataset, TrainOptions, VOCAB,
+    build_text_samples, dense, generate_self_text, split, SplitDataset, VOCAB,
     WINDOW_SIZE,
 };
 
@@ -37,14 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut layers = vec![layer_1, layer_2, final_layer];
     let SplitDataset { train_set, .. } = split(&text_samples, 0.9);
 
-    let model = train(
+    let model = dense::train(
         &mut layers,
         &train_set,
-        TrainOptions {
-            epochs: 100,
-            learning_rate: 0.01,
-            log_every: Some(1),
-        },
+        100,
+        0.01,
+        None,
+        Some(1),
+        None,
+        None,
     )?;
 
     let generated_txt = generate_self_text(&mut layers, "the ", 80, 0.7);

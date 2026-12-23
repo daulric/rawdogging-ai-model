@@ -1,7 +1,7 @@
 use rawdogging_ai_model::core::activation::{relu, sigmoid};
 use rawdogging_ai_model::core::layers::dense_layer::Layer;
 use rawdogging_ai_model::core::matrix::Matrix;
-use rawdogging_ai_model::core::run::{split, test, train, SplitDataset, TrainOptions, TrainingSample};
+use rawdogging_ai_model::core::run::{dense, split, test, SplitDataset, TrainingSample};
 
 fn main() -> Result<(), String> {
     let size: usize = 3; // Number of inputs to the neuron
@@ -46,15 +46,18 @@ fn main() -> Result<(), String> {
 
     let mut layers = vec![layer_1, layer_2, final_layer];
     let SplitDataset { train_set, test_set } = split(&training_data, 0.8);
+    
+    //let optimizer = Sdg::new(0.001);
 
-    let trained_model = train(
+    let trained_model = dense::train(
         &mut layers,
         &train_set,
-        TrainOptions {
-            epochs: 100,
-            learning_rate: 0.1,
-            log_every: Some(1),
-        },
+        100,
+        0.001,
+        Some(4),
+        Some(1),
+        Some(true),
+        None,
     )?;
 
     println!("Output: {:?}", trained_model.value);

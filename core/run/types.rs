@@ -43,12 +43,6 @@ pub struct FlatSample {
     pub target: Vec<f64>,
 }
 
-pub struct TrainOptions {
-    pub epochs: usize,
-    pub learning_rate: f64,
-    pub log_every: Option<usize>,
-}
-
 pub struct BatchTrainStats {
     pub total_loss: f64,
     pub sample_count: usize,

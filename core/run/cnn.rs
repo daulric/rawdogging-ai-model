@@ -108,7 +108,7 @@ pub fn count_cnn_parameters(conv_layers: &mut [Conv2DLayer], dense_layers: &mut 
     }
 }
 
-pub fn train_cnn_sample_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], mut gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], sample: &ImageSample, learning_rate: f64, use_softmax_ce: bool) -> Result<(f64, Matrix), String> {
+fn train_cnn_sample_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], mut gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], sample: &ImageSample, learning_rate: f64, use_softmax_ce: bool) -> Result<(f64, Matrix), String> {
     if dense_layers.is_empty() {
         return Err("Dense classifier layers cant be empty".to_string());
     }
@@ -307,20 +307,8 @@ pub fn train_cnn_sample_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mu
     Ok((sample_loss, final_output))
 }
 
-pub fn train_cnn_sample(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], sample: &ImageSample, learning_rate: f64, use_softmax_ce: bool) -> Result<(f64, Matrix), String> {
-    return train_cnn_sample_pooled(
-        conv_layers,
-        &mut [],
-        None,
-        dense_layers,
-        sample,
-        learning_rate,
-        use_softmax_ce,
-    )
-}
-
 /// Trains a batch of CNN samples with optional per-conv `MaxPool2DLayer`s and optional `GlobalAvgPool2D`.
-pub fn train_cnn_batch_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], mut gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], batch: &[ImageSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
+pub fn train(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], mut gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], batch: &[ImageSample], learning_rate: f64, use_gpu: Option<bool>) -> Result<BatchTrainStats, String> {
     if !learning_rate.is_finite() || learning_rate <= 0.0 || learning_rate > 1.0 {
         return Err(
             "Learning Rate cant be these value; recommend to keep between 0.01 to 1".to_string(),
@@ -337,6 +325,29 @@ pub fn train_cnn_batch_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut
             sample_count: 0,
             last_output: vec![vec![0.0]],
         });
+    }
+
+    if use_gpu.unwrap_or(false) {
+        print!("using gpu on cnn");
+
+        let input = &batch[0].input;
+        let (in_c, in_h, in_w) = (input.len(), input[0].len(), input[0][0].len());
+        let gpu = crate::core::gpu::GpuCnnTrainer::try_new_pooled_full_gpu(
+            conv_layers,
+            pool_layers,
+            gap.is_some(),
+            dense_layers,
+            in_c,
+            in_h,
+            in_w,
+            batch.len(),
+        ).ok_or_else(|| "Could not initialize the CNN GPU trainer".to_string())?;
+        let stats = gpu.train_minibatch_full_gpu(batch, learning_rate)?;
+        
+        gpu.sync_weights_to_conv_layers(conv_layers);
+        gpu.sync_weights_to_dense_layers(dense_layers);
+
+        return Ok(stats);
     }
 
     let use_softmax_ce = dense_layers.last().unwrap().activation_kind == ActivationKind::Softmax;
@@ -364,15 +375,4 @@ pub fn train_cnn_batch_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut
         sample_count: batch.len(),
         last_output,
     })
-}
-
-pub fn train_cnn_batch(conv_layers: &mut [Conv2DLayer], dense_layers: &mut [Layer], batch: &[ImageSample], learning_rate: f64) -> Result<BatchTrainStats, String> {
-    return train_cnn_batch_pooled(
-        conv_layers,
-        &mut [],
-        None,
-        dense_layers,
-        batch,
-        learning_rate,
-    )
 }
