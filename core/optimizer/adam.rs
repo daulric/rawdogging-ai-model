@@ -13,7 +13,7 @@ pub struct Adam {
 
 impl Adam {
     pub fn new(len: usize, lr: f64, beta1: f64, beta2: f64, epsilon: f64) -> Self {
-        Self {
+        return Self {
             lr,
             beta1,
             beta2,
@@ -33,20 +33,17 @@ impl Optimizer for Adam {
         let bc1 = 1.0 - self.beta1.powi(exp);
         let bc2 = 1.0 - self.beta2.powi(exp);
 
-        for (((p, &g), m), v) in params
-            .iter_mut()
-            .zip(grads.iter())
-            .zip(self.m.iter_mut())
-            .zip(self.v.iter_mut())
-        {
+        for (((p, &g), m), v) in params.iter_mut().zip(grads.iter()).zip(self.m.iter_mut()).zip(self.v.iter_mut()) {
             *m = self.beta1 * *m + (1.0 - self.beta1) * g;
             *v = self.beta2 * *v + (1.0 - self.beta2) * g * g;
+            
             let m_hat = *m / bc1;
             let v_hat = *v / bc2;
+            
             *p -= self.lr * m_hat / (v_hat.sqrt() + self.epsilon);
         }
         
-        Ok(())
+        return Ok(())
     }
 
     fn reset(&mut self) {

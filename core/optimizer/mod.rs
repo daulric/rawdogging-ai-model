@@ -1,6 +1,11 @@
 pub mod adam;
 pub mod sdg;
 pub mod momentum;
+pub mod nesterov;
+pub mod adagrad;
+pub mod rmsprop;
+pub mod adamw;
+pub mod adadelta;
 
 pub trait Optimizer {
     fn step(&mut self, params: &mut [f64], grads: &[f64]) -> Result<(), &'static str>;
