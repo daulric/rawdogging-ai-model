@@ -374,8 +374,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let epochs = 100;
-    let lr_max = 0.015;
-    let lr_min = 0.0005;
+    let lr_max = 0.001;
+    let lr_min = 0.00001;
+    
     let log_every = 1;
     let total_batches = train_entries.len().div_ceil(BATCH_SIZE);
     let progress_every = 50usize;
@@ -399,8 +400,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
 
         train_entries.shuffle(&mut rng);
-        train_entries.truncate(64);
-        test_entries.truncate(64);
 
         let mut epoch_loss = 0.0;
         let mut epoch_samples = 0usize;

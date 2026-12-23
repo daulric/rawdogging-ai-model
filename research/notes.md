@@ -2,3 +2,5 @@ we need to make a Convolutional and Pooling layers which processes the data into
 
 
 asl traning data from: https://data.mendeley.com/datasets/j4y5w2c8w9/1
+
+we have to create optimizers
