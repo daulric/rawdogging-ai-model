@@ -25,7 +25,7 @@ const IN_CHANNELS: usize = 3;
 const BATCH_SIZE: usize = 16;
 const MAX_DATASET_IMAGES: usize = 10_000;
 const INV_255: f64 = 1.0 / 255.0;
-const CLASSES: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const CLASSES: &[u8] = b"1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 #[derive(Clone)]
 struct ImageEntry {
@@ -34,12 +34,7 @@ struct ImageEntry {
     class_idx: usize,
 }
 
-pub fn image_to_tensor3d(
-    path: &str,
-    width: u32,
-    height: u32,
-    in_channels: usize,
-) -> Result<Tensor3D, Box<dyn std::error::Error>> {
+pub fn image_to_tensor3d(path: &str, width: u32, height: u32, in_channels: usize) -> Result<Tensor3D, Box<dyn std::error::Error>> {
     let img = image::open(path)?;
     let resized = if img.dimensions() == (width, height) {
         img
@@ -115,12 +110,7 @@ fn index_asl_dataset(root: &Path, class_names: &[String]) -> Vec<ImageEntry> {
     entries
 }
 
-fn decode_image_batch<'a>(
-    batch: &'a [ImageEntry],
-    width: u32,
-    height: u32,
-    in_channels: usize,
-) -> (Vec<(&'a ImageEntry, Tensor3D)>, usize) {
+fn decode_image_batch<'a>(batch: &'a [ImageEntry], width: u32, height: u32, in_channels: usize) -> (Vec<(&'a ImageEntry, Tensor3D)>, usize) {
     if batch.is_empty() {
         return (Vec::new(), 0);
     }
@@ -195,14 +185,7 @@ fn build_one_hot_targets(num_classes: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
-fn detect_image_cnn(
-    conv_layers: &mut [Conv2DLayer],
-    pool_layers: &mut [Option<MaxPool2DLayer>],
-    gap: Option<&mut GlobalAvgPool2D>,
-    dense_layers: &mut [Layer],
-    input: &Tensor3D,
-    class_names: &[String],
-) -> Result<(String, f64), &'static str> {
+fn detect_image_cnn(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], gap: Option<&mut GlobalAvgPool2D>, dense_layers: &mut [Layer], input: &Tensor3D, class_names: &[String]) -> Result<(String, f64), &'static str> {
     let output = forward_cnn_pooled(conv_layers, pool_layers, gap, dense_layers, input)?;
     let (best_idx, best_prob) = output
         .iter()
@@ -215,25 +198,19 @@ fn detect_image_cnn(
     Ok((class_names[best_idx].clone(), best_prob))
 }
 
-fn evaluate_test_set(
-    test_entries: &[ImageEntry],
-    conv_layers: &mut [Conv2DLayer],
-    pool_layers: &mut [Option<MaxPool2DLayer>],
-    gap: &mut Option<GlobalAvgPool2D>,
-    dense_layers: &mut [Layer],
-    class_names: &[String],
-    verbose: bool,
-) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
+fn evaluate_test_set(test_entries: &[ImageEntry], conv_layers: &mut [Conv2DLayer], pool_layers: &mut [Option<MaxPool2DLayer>], gap: &mut Option<GlobalAvgPool2D>, dense_layers: &mut [Layer], class_names: &[String], verbose: bool) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
     let mut test_correct = 0usize;
     let mut test_total = 0usize;
     let mut failed_total = 0usize;
 
     for batch_entries in test_entries.chunks(BATCH_SIZE) {
-        let (decoded_batch, failed) =
+        let (mut decoded_batch, failed) =
             decode_image_batch(batch_entries, IMG_WIDTH, IMG_HEIGHT, IN_CHANNELS);
         failed_total += failed;
 
-        for (entry, input) in &decoded_batch {
+        for (entry, input) in &mut decoded_batch {
+            normalize(input);
+
             let (predicted_label, confidence) = detect_image_cnn(
                 conv_layers,
                 pool_layers,
@@ -275,10 +252,16 @@ fn evaluate_test_set(
     Ok((test_correct, test_total, accuracy))
 }
 
+fn normalize(tensor: &mut Tensor3D) {
+    for val in tensor.iter_mut().flatten().flatten() {
+        *val = (*val - 0.5) * 4.0;
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Indexing ASL dataset...");
 
-    let root = Path::new("./data/asl_alphabet/asl_alphabet_train");
+    let root = Path::new("./data/asl_alphabet");
     let class_names: Vec<String> = CLASSES.iter().map(|&b| (b as char).to_string()).collect();
     let num_classes = class_names.len();
     let targets = build_one_hot_targets(num_classes);
@@ -286,7 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let all_entries = index_asl_dataset(root, &class_names);
     if all_entries.is_empty() {
         return Err(
-            "No valid ASL images found! Check ./data/asl_alphabet/asl_alphabet_train.".into(),
+            "No valid ASL images found! Check ./data/asl_alphabet.".into(),
         );
     }
 
@@ -390,7 +373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("No suitable GPU found; falling back to CPU for Conv2D + pooling.");
     }
 
-    let epochs = 25;
+    let epochs = 100;
     let lr_max = 0.015;
     let lr_min = 0.0005;
     let log_every = 1;
@@ -416,6 +399,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
 
         train_entries.shuffle(&mut rng);
+        train_entries.truncate(64);
+        test_entries.truncate(64);
+
         let mut epoch_loss = 0.0;
         let mut epoch_samples = 0usize;
         let mut epoch_failed_decodes = 0usize;
@@ -429,6 +415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .map(|(entry, mut input)| {
                     augment_tensor3d(&mut input, &mut rng, false);
+                    normalize(&mut input);
                     ImageSample {
                         input,
                         target: targets[entry.class_idx].iter().map(|&t| vec![t]).collect(),

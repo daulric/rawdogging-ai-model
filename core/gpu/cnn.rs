@@ -627,13 +627,6 @@ impl GpuCnnTrainer {
         } else {
             &last_conv.a_buf
         };
-        let cnn_grad_in_buf = if let Some(gap) = &gap_state {
-            &gap.grad_out_buf
-        } else if let Some(pool) = &last_conv.pool {
-            &pool.grad_out_buf
-        } else {
-            &last_conv.grad_out_buf
-        };
 
         let num_classes = dense_layers.last().unwrap().neurons.len();
         let targets_bytes = (max_batch_size * num_classes * std::mem::size_of::<f32>()) as u64;
@@ -757,11 +750,6 @@ impl GpuCnnTrainer {
             } else {
                 &dense_states[d_idx - 1].a_buf
             };
-            let grad_out_ref = if d_idx == 0 {
-                cnn_grad_in_buf
-            } else {
-                &dense_states[d_idx - 1].grad_out_buf
-            };
 
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("dense_bg"),
@@ -774,7 +762,7 @@ impl GpuCnnTrainer {
                     wgpu::BindGroupEntry { binding: 4, resource: z_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: a_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: delta_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: grad_out_ref.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: grad_out_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: grad_in_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: targets_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: loss_buf.as_entire_binding() },

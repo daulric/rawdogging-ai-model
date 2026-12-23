@@ -247,7 +247,7 @@ fn conv2d_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64, 1, 1)
 fn conv2d_compute_delta(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+    let idx = gid.x + gid.y * 4194240u;;
     let total = params.batch_size * params.out_c * params.out_h * params.out_w;
     if (idx >= total) {
         return;
