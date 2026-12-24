@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let train_cfg = GptTrainConfig {
         epochs: 100,
         steps_per_epoch: 40,
+        use_gpu: true,
         ..GptTrainConfig::default()
     };
 

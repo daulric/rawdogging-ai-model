@@ -12,6 +12,7 @@ pub struct GptTrainConfig {
     pub lr_min: f64,
     pub weight_decay: f64,
     pub max_grad_norm: f64,
+    pub use_gpu: bool,
 }
 
 impl Default for GptTrainConfig {
@@ -24,6 +25,7 @@ impl Default for GptTrainConfig {
             lr_min: 3e-4,
             weight_decay: 0.01,
             max_grad_norm: 1.0,
+            use_gpu: true,
         }
     }
 }
@@ -55,15 +57,69 @@ pub fn train_gpt(
         return Err("epochs, steps_per_epoch, and batch_size must be non-zero");
     }
 
-    let mut optimizer = GptOptimizer::new(model, cfg.lr_max, cfg.weight_decay);
     let max_start = tokens.len() - model.context - 1;
     let total_steps = cfg.epochs * cfg.steps_per_epoch;
     let warmup_steps = (total_steps / 20).max(1);
     let mut rng = rand::rng();
     let mut global_step = 0usize;
 
+    if cfg.use_gpu {
+        if let Some(mut gpu) = crate::core::gpu::GpuGptTrainer::try_new(
+            model,
+            cfg.batch_size,
+            cfg.lr_max,
+            cfg.weight_decay,
+            cfg.max_grad_norm,
+        ) {
+            println!(
+                "Training on GPU with {} chars ({} epochs x {} AdamW steps x batch {} = {} tokens/epoch)...",
+                tokens.len(),
+                cfg.epochs,
+                cfg.steps_per_epoch,
+                cfg.batch_size,
+                cfg.steps_per_epoch * cfg.batch_size * model.context
+            );
+            let mut batch_inputs = vec![0u32; cfg.batch_size * model.context];
+            let mut batch_labels = vec![0u32; cfg.batch_size * model.context];
+
+            for epoch in 0..cfg.epochs {
+                let mut epoch_loss = 0.0;
+                let mut lr = cfg.lr_max;
+
+                for _ in 0..cfg.steps_per_epoch {
+                    lr = cosine_lr(global_step, total_steps, warmup_steps, cfg.lr_max, cfg.lr_min);
+                    for b in 0..cfg.batch_size {
+                        let start = rng.random_range(0..=max_start);
+                        let off = b * model.context;
+                        for s in 0..model.context {
+                            batch_inputs[off + s] = tokens[start + s] as u32;
+                            batch_labels[off + s] = tokens[start + s + 1] as u32;
+                        }
+                    }
+                    epoch_loss += gpu.train_step(&batch_inputs, &batch_labels, lr)?;
+                    global_step += 1;
+                }
+
+                println!(
+                    "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                    epoch + 1,
+                    cfg.epochs,
+                    lr,
+                    epoch_loss / cfg.steps_per_epoch as f64
+                );
+            }
+
+            gpu.sync_weights_to_model(model);
+            return Ok(());
+        } else {
+            println!("No suitable GPU found; falling back to CPU for GPT training.");
+        }
+    }
+
+    let mut optimizer = GptOptimizer::new(model, cfg.lr_max, cfg.weight_decay);
+
     println!(
-        "Training on {} chars ({} epochs x {} AdamW steps x batch {} = {} tokens/epoch)...",
+        "Training on CPU with {} chars ({} epochs x {} AdamW steps x batch {} = {} tokens/epoch)...",
         tokens.len(),
         cfg.epochs,
         cfg.steps_per_epoch,
