@@ -98,4 +98,119 @@ impl MultiHeadAttention {
 
         return self.out_proj.forward(&concat, seq_len)
     }
+
+    pub fn backward(&mut self, x: &[f64], grad_out: &[f64], seq_len: usize) -> Result<Vec<f64>, &'static str> {
+        
+        if x.len() != seq_len * self.d_model || grad_out.len() != x.len() {
+            return Err("MultiHeadAttention::backward input shape mismatch");
+        }
+
+        let q = self.q_proj.forward(x, seq_len)?;
+        let k = self.k_proj.forward(x, seq_len)?;
+        let v = self.v_proj.forward(x, seq_len)?;
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+
+        let mut concat = vec![0.0; x.len()];
+        let mut all_weights = vec![0.0; self.n_heads * seq_len * seq_len];
+
+        for h in 0..self.n_heads {
+            let head_offset = h * self.head_dim;
+
+            for i in 0..seq_len {
+                let mut max_score = f64::NEG_INFINITY;
+
+                for j in 0..seq_len {
+                    let index = h * seq_len * seq_len + i * seq_len + j;
+
+                    if self.causal && j > i {
+                        all_weights[index] = f64::NEG_INFINITY;
+                        continue;
+                    }
+
+                    let mut score = 0.0;
+
+                    for d in 0..self.head_dim {
+                        score += q[i * self.d_model + head_offset + d]
+                            * k[j * self.d_model + head_offset + d];
+                    }
+
+                    score *= scale;
+                    all_weights[index] = score;
+                    max_score = max_score.max(score);
+                }
+
+                let mut sum = 0.0;
+
+                for j in 0..seq_len {
+                    let index = h * seq_len * seq_len + i * seq_len + j;
+
+                    let weight = if all_weights[index].is_finite() {
+                        (all_weights[index] - max_score).exp()
+                    } else {
+                        0.0
+                    };
+
+                    all_weights[index] = weight;
+                    sum += weight;
+                }
+
+                for j in 0..seq_len {
+                    let index = h * seq_len * seq_len + i * seq_len + j;
+                    all_weights[index] /= sum;
+
+                    let weight = all_weights[index];
+
+                    for d in 0..self.head_dim {
+                        concat[i * self.d_model + head_offset + d] +=
+                            weight * v[j * self.d_model + head_offset + d];
+                    }
+                }
+            }
+        }
+
+        let grad_concat = self.out_proj.backward(&concat, grad_out, seq_len)?;
+        let mut grad_q = vec![0.0; x.len()];
+        let mut grad_k = vec![0.0; x.len()];
+        let mut grad_v = vec![0.0; x.len()];
+
+        for h in 0..self.n_heads {
+            let head_offset = h * self.head_dim;
+
+            for i in 0..seq_len {
+                let mut grad_weights = vec![0.0; seq_len];
+                
+                for j in 0..seq_len {
+                    let weight = all_weights[h * seq_len * seq_len + i * seq_len + j];
+                    for d in 0..self.head_dim {
+                        let grad_context = grad_concat[i * self.d_model + head_offset + d];
+                        grad_weights[j] += grad_context * v[j * self.d_model + head_offset + d];
+                        grad_v[j * self.d_model + head_offset + d] +=
+                            weight * grad_context;
+                    }
+                }
+
+                let weighted_sum: f64 = (0..seq_len)
+                    .map(|j| all_weights[h * seq_len * seq_len + i * seq_len + j] * grad_weights[j])
+                    .sum();
+
+                for j in 0..seq_len {
+                    let weight = all_weights[h * seq_len * seq_len + i * seq_len + j];
+                    let grad_score = weight * (grad_weights[j] - weighted_sum) * scale;
+
+                    for d in 0..self.head_dim {
+                        grad_q[i * self.d_model + head_offset + d] +=
+                            grad_score * k[j * self.d_model + head_offset + d];
+                        grad_k[j * self.d_model + head_offset + d] +=
+                            grad_score * q[i * self.d_model + head_offset + d];
+                    }
+                }
+            }
+        }
+
+        let dq = self.q_proj.backward(x, &grad_q, seq_len)?;
+        let dk = self.k_proj.backward(x, &grad_k, seq_len)?;
+        let dv = self.v_proj.backward(x, &grad_v, seq_len)?;
+
+        return Ok(dq.iter().zip(dk).zip(dv).map(|((a, b), c)| a + b + c).collect())
+    }
 }

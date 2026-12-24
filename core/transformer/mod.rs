@@ -14,6 +14,7 @@ pub use norm::RmsNorm;
 pub struct TransformerConfig {
     pub d_model: usize,
     pub n_heads: usize,
+    pub n_layers: usize,
     pub d_ff: usize,
     pub causal: bool,
     pub eps: f64,
@@ -22,7 +23,7 @@ pub struct TransformerConfig {
 impl TransformerConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
 
-        if self.d_model == 0 || self.n_heads == 0 || self.d_ff == 0 {
+        if self.d_model == 0 || self.n_heads == 0 || self.n_layers == 0 || self.d_ff == 0 {
             return Err("Transformer Configuration dimensions cant be 0");
         }
 

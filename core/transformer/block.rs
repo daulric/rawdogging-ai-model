@@ -39,4 +39,32 @@ impl TransformerBlock {
         
         return Ok(out)
     }
+
+    pub fn backward(&mut self, x: &[f64], grad_out: &[f64], seq_len: usize) -> Result<Vec<f64>, &'static str> {
+        if x.len() != grad_out.len() {
+            return Err("TransformerBlock::backward input shape mismatch");
+        }
+
+        let n1 = self.norm1.forward(x, seq_len)?;
+        let attention = self.attn.forward(&n1, seq_len)?;
+        let h1: Vec<f64> = x.iter().zip(attention).map(|(a, b)| a + b).collect();
+
+        let n2 = self.norm2.forward(&h1, seq_len)?;
+        let grad_ffn = self.ffn.backward(&n2, grad_out, seq_len)?;
+        let grad_h1_from_ffn = self.norm2.backward(&h1, &grad_ffn, seq_len)?;
+        let grad_h1: Vec<f64> = grad_out
+            .iter()
+            .zip(grad_h1_from_ffn)
+            .map(|(a, b)| a + b)
+            .collect();
+
+        let grad_n1 = self.attn.backward(&n1, &grad_h1, seq_len)?;
+        let grad_x_from_attention = self.norm1.backward(x, &grad_n1, seq_len)?;
+        
+        return Ok(grad_h1
+            .iter()
+            .zip(grad_x_from_attention)
+            .map(|(a, b)| a + b)
+            .collect())
+    }
 }
