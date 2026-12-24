@@ -176,21 +176,45 @@ struct LinearParams {
 @group(0) @binding(2) var<storage, read> p_buf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> y_buf: array<f32>;
 
-@compute @workgroup_size(256)
-fn linear_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = params.tokens * params.out_features;
-    if (idx >= total) {
-        return;
+var<workgroup> tile_x: array<array<f32, 16>, 16>;
+var<workgroup> tile_w: array<array<f32, 16>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn linear_forward(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = gid.y;
+    let col = gid.x;
+    let ly = lid.y;
+    let lx = lid.x;
+    let num_tiles = (params.in_features + 15u) / 16u;
+    var acc = 0.0;
+
+    for (var ti = 0u; ti < num_tiles; ti = ti + 1u) {
+        let kx = ti * 16u + lx;
+        let ky = ti * 16u + ly;
+        if (row < params.tokens && kx < params.in_features) {
+            tile_x[ly][lx] = x_buf[row * params.in_features + kx];
+        } else {
+            tile_x[ly][lx] = 0.0;
+        }
+        if (ky < params.in_features && col < params.out_features) {
+            tile_w[ly][lx] = p_buf[params.w_off + ky * params.out_features + col];
+        } else {
+            tile_w[ly][lx] = 0.0;
+        }
+        workgroupBarrier();
+
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_x[ly][k] * tile_w[k][lx];
+        }
+        workgroupBarrier();
     }
-    let t = idx / params.out_features;
-    let o = idx % params.out_features;
-    let x_base = t * params.in_features;
-    var acc = p_buf[params.b_off + o];
-    for (var i = 0u; i < params.in_features; i = i + 1u) {
-        acc = acc + x_buf[x_base + i] * p_buf[params.w_off + i * params.out_features + o];
+
+    if (row < params.tokens && col < params.out_features) {
+        y_buf[row * params.out_features + col] = acc + p_buf[params.b_off + col];
     }
-    y_buf[idx] = acc;
 }
 "#;
 
@@ -211,22 +235,45 @@ struct LinearParams {
 @group(0) @binding(2) var<storage, read> p_buf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> grad_x_buf: array<f32>;
 
-@compute @workgroup_size(256)
-fn linear_backward_x(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = params.tokens * params.in_features;
-    if (idx >= total) {
-        return;
-    }
-    let t = idx / params.in_features;
-    let i = idx % params.in_features;
-    let go_base = t * params.out_features;
-    let w_base = params.w_off + i * params.out_features;
+var<workgroup> tile_gy: array<array<f32, 16>, 16>;
+var<workgroup> tile_wt: array<array<f32, 16>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn linear_backward_x(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = gid.y;
+    let col = gid.x;
+    let ly = lid.y;
+    let lx = lid.x;
+    let num_tiles = (params.out_features + 15u) / 16u;
     var acc = 0.0;
-    for (var o = 0u; o < params.out_features; o = o + 1u) {
-        acc = acc + grad_y_buf[go_base + o] * p_buf[w_base + o];
+
+    for (var ti = 0u; ti < num_tiles; ti = ti + 1u) {
+        let kx = ti * 16u + lx;
+        let ky = ti * 16u + ly;
+        if (row < params.tokens && kx < params.out_features) {
+            tile_gy[ly][lx] = grad_y_buf[row * params.out_features + kx];
+        } else {
+            tile_gy[ly][lx] = 0.0;
+        }
+        if (col < params.in_features && ky < params.out_features) {
+            tile_wt[ly][lx] = p_buf[params.w_off + col * params.out_features + ky];
+        } else {
+            tile_wt[ly][lx] = 0.0;
+        }
+        workgroupBarrier();
+
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_gy[ly][k] * tile_wt[k][lx];
+        }
+        workgroupBarrier();
     }
-    grad_x_buf[idx] = acc;
+
+    if (row < params.tokens && col < params.in_features) {
+        grad_x_buf[row * params.in_features + col] = acc;
+    }
 }
 "#;
 
@@ -247,20 +294,45 @@ struct LinearParams {
 @group(0) @binding(2) var<storage, read> grad_y_buf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> g_buf: array<f32>;
 
-@compute @workgroup_size(256)
-fn linear_backward_w(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let total = params.in_features * params.out_features;
-    if (idx >= total) {
-        return;
-    }
-    let i = idx / params.out_features;
-    let o = idx % params.out_features;
+var<workgroup> tile_xt: array<array<f32, 16>, 16>;
+var<workgroup> tile_gy2: array<array<f32, 16>, 16>;
+
+@compute @workgroup_size(16, 16)
+fn linear_backward_w(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = gid.y;
+    let col = gid.x;
+    let ly = lid.y;
+    let lx = lid.x;
+    let num_tiles = (params.tokens + 15u) / 16u;
     var acc = 0.0;
-    for (var t = 0u; t < params.tokens; t = t + 1u) {
-        acc = acc + x_buf[t * params.in_features + i] * grad_y_buf[t * params.out_features + o];
+
+    for (var ti = 0u; ti < num_tiles; ti = ti + 1u) {
+        let kx = ti * 16u + lx;
+        let ky = ti * 16u + ly;
+        if (kx < params.tokens && row < params.in_features) {
+            tile_xt[ly][lx] = x_buf[kx * params.in_features + row];
+        } else {
+            tile_xt[ly][lx] = 0.0;
+        }
+        if (ky < params.tokens && col < params.out_features) {
+            tile_gy2[ly][lx] = grad_y_buf[ky * params.out_features + col];
+        } else {
+            tile_gy2[ly][lx] = 0.0;
+        }
+        workgroupBarrier();
+
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            acc = acc + tile_xt[ly][k] * tile_gy2[k][lx];
+        }
+        workgroupBarrier();
     }
-    g_buf[params.w_off + idx] = acc;
+
+    if (row < params.in_features && col < params.out_features) {
+        g_buf[params.w_off + row * params.out_features + col] = acc;
+    }
 }
 
 @compute @workgroup_size(256)

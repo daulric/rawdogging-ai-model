@@ -1,7 +1,10 @@
 use rand::Rng;
 
+use crate::aggregation::get_data_set::save_to_file;
+use crate::core::gpt::export::export_gpt_weights;
 use crate::core::gpt::model::GptModel;
 use crate::core::gpt::optimizer::GptOptimizer;
+use crate::core::gpt::vocab::Vocab;
 
 #[derive(Clone, Debug)]
 pub struct GptTrainConfig {
@@ -13,6 +16,8 @@ pub struct GptTrainConfig {
     pub weight_decay: f64,
     pub max_grad_norm: f64,
     pub use_gpu: bool,
+    pub eval_every: usize,
+    pub checkpoint_every: usize,
 }
 
 impl Default for GptTrainConfig {
@@ -26,6 +31,8 @@ impl Default for GptTrainConfig {
             weight_decay: 0.01,
             max_grad_norm: 1.0,
             use_gpu: true,
+            eval_every: 10,
+            checkpoint_every: 0,
         }
     }
 }
@@ -45,10 +52,62 @@ pub fn cosine_lr(
     lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos())
 }
 
+fn split_train_val(tokens: &[usize], context: usize) -> (&[usize], Option<&[usize]>) {
+    let min_val = context + 2;
+    if tokens.len() < min_val * 5 {
+        return (tokens, None);
+    }
+    let val_len = (tokens.len() / 100).max(min_val).min(50_000);
+    let split = tokens.len() - val_len;
+    (&tokens[..split], Some(&tokens[split..]))
+}
+
+fn compute_val_loss(model: &GptModel, val_tokens: &[usize], num_windows: usize) -> Option<f64> {
+    if val_tokens.len() <= model.context + 1 {
+        return None;
+    }
+    let max_start = val_tokens.len() - model.context - 1;
+    let count = num_windows.max(1);
+    let stride = (max_start / count).max(1);
+    let mut sum = 0.0;
+    let mut seen = 0usize;
+    for i in 0..count {
+        let start = (i * stride).min(max_start);
+        if let Ok(loss) = model.sequence_loss(
+            &val_tokens[start..start + model.context],
+            &val_tokens[start + 1..start + model.context + 1],
+        ) {
+            sum += loss;
+            seen += 1;
+        }
+    }
+    (seen > 0).then_some(sum / seen as f64)
+}
+
+fn save_checkpoint(model: &GptModel, vocab: &Vocab, epoch: usize) {
+    let exported = export_gpt_weights(model, vocab);
+    if let Ok(json) = serde_json::to_string_pretty(&exported) {
+        if let Err(err) = save_to_file("gpt_weights", "json", &json) {
+            eprintln!("Warning: checkpoint save failed at epoch {}: {}", epoch, err);
+        } else {
+            println!("  [checkpoint saved at epoch {} -> out/gpt_weights.json]", epoch);
+        }
+    }
+}
+
 pub fn train_gpt(
     model: &mut GptModel,
     tokens: &[usize],
     cfg: &GptTrainConfig,
+) -> Result<(), &'static str> {
+    train_gpt_with_checkpoints(model, tokens, cfg, None)
+}
+
+pub fn train_gpt_with_checkpoints(
+    model: &mut GptModel,
+    tokens: &[usize],
+    cfg: &GptTrainConfig,
+    vocab: Option<&Vocab>,
 ) -> Result<(), &'static str> {
     if tokens.len() <= model.context + 1 {
         return Err("training text must contain more characters than the context length");
@@ -57,7 +116,8 @@ pub fn train_gpt(
         return Err("epochs, steps_per_epoch, and batch_size must be non-zero");
     }
 
-    let max_start = tokens.len() - model.context - 1;
+    let (train_tokens, val_tokens) = split_train_val(tokens, model.context);
+    let max_start = train_tokens.len() - model.context - 1;
     let total_steps = cfg.epochs * cfg.steps_per_epoch;
     let warmup_steps = (total_steps / 20).max(1);
     let mut rng = rand::rng();
@@ -72,8 +132,9 @@ pub fn train_gpt(
             cfg.max_grad_norm,
         ) {
             println!(
-                "Training on GPU with {} chars ({} epochs x {} AdamW steps x batch {} = {} tokens/epoch)...",
-                tokens.len(),
+                "Training on GPU with {} train chars ({} val chars) | {} epochs x {} AdamW steps x batch {} = {} tokens/epoch",
+                train_tokens.len(),
+                val_tokens.map_or(0, |v| v.len()),
                 cfg.epochs,
                 cfg.steps_per_epoch,
                 cfg.batch_size,
@@ -92,21 +153,60 @@ pub fn train_gpt(
                         let start = rng.random_range(0..=max_start);
                         let off = b * model.context;
                         for s in 0..model.context {
-                            batch_inputs[off + s] = tokens[start + s] as u32;
-                            batch_labels[off + s] = tokens[start + s + 1] as u32;
+                            batch_inputs[off + s] = train_tokens[start + s] as u32;
+                            batch_labels[off + s] = train_tokens[start + s + 1] as u32;
                         }
                     }
                     epoch_loss += gpu.train_step(&batch_inputs, &batch_labels, lr)?;
                     global_step += 1;
                 }
 
-                println!(
-                    "epoch {}/{} | lr: {:.5} | loss: {:.4}",
-                    epoch + 1,
-                    cfg.epochs,
-                    lr,
-                    epoch_loss / cfg.steps_per_epoch as f64
-                );
+                let epoch_num = epoch + 1;
+                let need_eval =
+                    cfg.eval_every > 0 && (epoch_num % cfg.eval_every == 0 || epoch_num == cfg.epochs);
+                let need_ckpt =
+                    cfg.checkpoint_every > 0 && epoch_num % cfg.checkpoint_every == 0 && epoch_num < cfg.epochs;
+
+                if need_eval || need_ckpt {
+                    gpu.sync_weights_to_model(model);
+                }
+
+                if need_eval {
+                    if let Some(vt) = val_tokens {
+                        if let Some(val_loss) = compute_val_loss(model, vt, 16) {
+                            println!(
+                                "epoch {}/{} | lr: {:.5} | train_loss: {:.4} | val_loss: {:.4}",
+                                epoch_num,
+                                cfg.epochs,
+                                lr,
+                                epoch_loss / cfg.steps_per_epoch as f64,
+                                val_loss
+                            );
+                        }
+                    } else {
+                        println!(
+                            "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                            epoch_num,
+                            cfg.epochs,
+                            lr,
+                            epoch_loss / cfg.steps_per_epoch as f64
+                        );
+                    }
+                } else {
+                    println!(
+                        "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                        epoch_num,
+                        cfg.epochs,
+                        lr,
+                        epoch_loss / cfg.steps_per_epoch as f64
+                    );
+                }
+
+                if need_ckpt {
+                    if let Some(v) = vocab {
+                        save_checkpoint(model, v, epoch_num);
+                    }
+                }
             }
 
             gpu.sync_weights_to_model(model);
@@ -119,8 +219,9 @@ pub fn train_gpt(
     let mut optimizer = GptOptimizer::new(model, cfg.lr_max, cfg.weight_decay);
 
     println!(
-        "Training on CPU with {} chars ({} epochs x {} AdamW steps x batch {} = {} tokens/epoch)...",
-        tokens.len(),
+        "Training on CPU with {} train chars ({} val chars) | {} epochs x {} AdamW steps x batch {} = {} tokens/epoch",
+        train_tokens.len(),
+        val_tokens.map_or(0, |v| v.len()),
         cfg.epochs,
         cfg.steps_per_epoch,
         cfg.batch_size,
@@ -140,8 +241,8 @@ pub fn train_gpt(
             for _ in 0..cfg.batch_size {
                 let start = rng.random_range(0..=max_start);
                 batch_loss += model.accumulate_sequence_grad(
-                    &tokens[start..start + model.context],
-                    &tokens[start + 1..start + model.context + 1],
+                    &train_tokens[start..start + model.context],
+                    &train_tokens[start + 1..start + model.context + 1],
                 )?;
             }
 
@@ -152,13 +253,45 @@ pub fn train_gpt(
             global_step += 1;
         }
 
-        println!(
-            "epoch {}/{} | lr: {:.5} | loss: {:.4}",
-            epoch + 1,
-            cfg.epochs,
-            lr,
-            epoch_loss / cfg.steps_per_epoch as f64
-        );
+        let epoch_num = epoch + 1;
+        let need_eval =
+            cfg.eval_every > 0 && (epoch_num % cfg.eval_every == 0 || epoch_num == cfg.epochs);
+        if need_eval {
+            if let Some(vt) = val_tokens {
+                if let Some(val_loss) = compute_val_loss(model, vt, 16) {
+                    println!(
+                        "epoch {}/{} | lr: {:.5} | train_loss: {:.4} | val_loss: {:.4}",
+                        epoch_num,
+                        cfg.epochs,
+                        lr,
+                        epoch_loss / cfg.steps_per_epoch as f64,
+                        val_loss
+                    );
+                }
+            } else {
+                println!(
+                    "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                    epoch_num,
+                    cfg.epochs,
+                    lr,
+                    epoch_loss / cfg.steps_per_epoch as f64
+                );
+            }
+        } else {
+            println!(
+                "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                epoch_num,
+                cfg.epochs,
+                lr,
+                epoch_loss / cfg.steps_per_epoch as f64
+            );
+        }
+
+        if cfg.checkpoint_every > 0 && epoch_num % cfg.checkpoint_every == 0 && epoch_num < cfg.epochs {
+            if let Some(v) = vocab {
+                save_checkpoint(model, v, epoch_num);
+            }
+        }
     }
 
     Ok(())

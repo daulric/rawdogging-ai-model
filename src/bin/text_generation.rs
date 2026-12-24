@@ -1,21 +1,21 @@
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, save_to_file};
 use rawdogging_ai_model::core::gpt::{
-    export_gpt_weights, train_gpt, GptConfig, GptModel, GptTrainConfig, Vocab,
+    export_gpt_weights, train_gpt_with_checkpoints, GptConfig, GptModel, GptTrainConfig, Vocab,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let raw = get_data_set_txt("./data/text/combined_sentences.txt")?;
+    let raw = get_data_set_txt("./data/text/english_1m_sentences.txt")?;
     let normalized = raw.replace("\r\n", "\n").to_lowercase();
     let vocab = Vocab::from_text(&normalized);
     let tokens = vocab.encode(&normalized);
 
     let model_cfg = GptConfig {
         vocab_size: vocab.len(),
-        context: 32,
-        d_model: 32,
-        n_heads: 4,
+        context: 64,
+        d_model: 128,
+        n_heads: 8,
         n_layers: 4,
-        d_ff: 128,
+        d_ff: 512,
         eps: 1e-5,
     };
 
@@ -23,8 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let train_cfg = GptTrainConfig {
         epochs: 100,
-        steps_per_epoch: 40,
+        steps_per_epoch: 100,
+        batch_size: 16,
+        lr_max: 1e-3,
+        lr_min: 1e-4,
         use_gpu: true,
+        eval_every: 10,
+        checkpoint_every: 10,
         ..GptTrainConfig::default()
     };
 
@@ -39,15 +44,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.parameter_count()
     );
 
-    train_gpt(&mut model, &tokens, &train_cfg)?;
+    train_gpt_with_checkpoints(&mut model, &tokens, &train_cfg, Some(&vocab))?;
 
     let exported = export_gpt_weights(&model, &vocab);
     let weights_json = serde_json::to_string_pretty(&exported)?;
     save_to_file("gpt_weights", "json", &weights_json)?;
 
-    println!(
-        "\nGenerated text:\n{}",
-        model.generate(&vocab, "the ", 160, 0.8)?
-    );
+    println!("\nSample completed sentences:");
+    for seed in ["the ", "i think ", "she was ", "do you "] {
+        println!(
+            "  -> {}",
+            model.generate_top_p(&vocab, seed, 140, 0.7, 0.9, true)?
+        );
+    }
     Ok(())
 }

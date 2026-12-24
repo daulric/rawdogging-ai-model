@@ -432,6 +432,7 @@
 
       <div class="actions">
         <button class="btn primary" id="acceptBtn" disabled>Accept Top</button>
+        <button class="btn" id="sentenceBtn" disabled>Complete Sentence</button>
         <button class="btn" id="generateBtn" disabled>Continue (+40 chars)</button>
         <button class="btn" id="clearBtn" disabled>Clear</button>
         <span class="timing" id="timing"></span>
@@ -441,6 +442,10 @@
         <div class="control">
           <label for="tempRange"><span>Temperature</span><span id="tempVal">0.70</span></label>
           <input type="range" id="tempRange" min="0.1" max="1.5" step="0.05" value="0.7" />
+        </div>
+        <div class="control">
+          <label for="topPRange"><span>Top-p</span><span id="topPVal">0.90</span></label>
+          <input type="range" id="topPRange" min="0.2" max="1.0" step="0.05" value="0.9" />
         </div>
         <div class="control">
           <label for="beamRange"><span>Suggestions</span><span id="beamVal">5</span></label>
@@ -477,11 +482,14 @@
     const suggestionsEl = document.getElementById("suggestions");
     const probListEl = document.getElementById("probList");
     const acceptBtn = document.getElementById("acceptBtn");
+    const sentenceBtn = document.getElementById("sentenceBtn");
     const generateBtn = document.getElementById("generateBtn");
     const clearBtn = document.getElementById("clearBtn");
     const timingEl = document.getElementById("timing");
     const tempRange = document.getElementById("tempRange");
     const tempVal = document.getElementById("tempVal");
+    const topPRange = document.getElementById("topPRange");
+    const topPVal = document.getElementById("topPVal");
     const beamRange = document.getElementById("beamRange");
     const beamVal = document.getElementById("beamVal");
     const maxWordRange = document.getElementById("maxWordRange");
@@ -740,13 +748,31 @@
       return probs;
     }
 
-    function sampleIndex(probs) {
-      let r = Math.random();
+    function sampleTopP(probs, topP) {
+      const ranked = [];
       for (let i = 0; i < probs.length; i++) {
-        if (r < probs[i]) return i;
-        r -= probs[i];
+        ranked.push({ id: i, prob: probs[i] });
       }
-      return probs.length - 1;
+      ranked.sort((a, b) => b.prob - a.prob);
+
+      let cum = 0;
+      let cutoff = ranked.length;
+      for (let i = 0; i < ranked.length; i++) {
+        cum += ranked[i].prob;
+        if (cum >= topP) {
+          cutoff = i + 1;
+          break;
+        }
+      }
+      const kept = ranked.slice(0, Math.max(1, cutoff));
+      let total = 0;
+      for (const item of kept) total += item.prob;
+      let r = Math.random() * total;
+      for (const item of kept) {
+        if (r < item.prob) return item.id;
+        r -= item.prob;
+      }
+      return kept[kept.length - 1].id;
     }
 
     function formatCharLabel(ch) {
@@ -965,18 +991,23 @@
       debounceTimer = setTimeout(updateAutocomplete, 60);
     }
 
-    function handleContinue() {
+    function handleGenerate(maxChars, stopAtSentence) {
       if (!model) return;
       const temperature = parseFloat(tempRange.value);
+      const topP = parseFloat(topPRange.value);
       let ids = encodeText(model, textInput.value || "the ");
       if (ids.length === 0) ids = [model.fallbackId];
       let appended = "";
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; i < maxChars; i++) {
         const logits = nextLogits(model, ids);
         const probs = softmax(logits, temperature);
-        const pick = sampleIndex(probs);
+        const pick = sampleTopP(probs, topP);
         ids.push(pick);
-        appended += model.vocab[pick] ?? "";
+        const ch = model.vocab[pick] ?? "";
+        appended += ch;
+        if (stopAtSentence && (ch === "." || ch === "?" || ch === "!" || ch === "\n")) {
+          break;
+        }
       }
       if (!textInput.value) textInput.value = "the ";
       textInput.value += appended;
@@ -1017,6 +1048,7 @@
 
         textInput.disabled = false;
         textInput.placeholder = 'Start typing (e.g. "the ") and press Tab to autocomplete...';
+        sentenceBtn.disabled = false;
         generateBtn.disabled = false;
         clearBtn.disabled = false;
         textInput.focus();
@@ -1026,6 +1058,7 @@
         metaGrid.hidden = true;
         textInput.disabled = true;
         acceptBtn.disabled = true;
+        sentenceBtn.disabled = true;
         generateBtn.disabled = true;
         clearBtn.disabled = true;
         statusEl.className = "status error";
@@ -1062,7 +1095,8 @@
     });
 
     acceptBtn.addEventListener("click", () => acceptSuggestion(currentSuggestions[0]));
-    generateBtn.addEventListener("click", handleContinue);
+    sentenceBtn.addEventListener("click", () => handleGenerate(140, true));
+    generateBtn.addEventListener("click", () => handleGenerate(40, false));
     clearBtn.addEventListener("click", () => {
       textInput.value = "";
       textInput.focus();
@@ -1072,6 +1106,9 @@
     tempRange.addEventListener("input", () => {
       tempVal.textContent = parseFloat(tempRange.value).toFixed(2);
       scheduleUpdate();
+    });
+    topPRange.addEventListener("input", () => {
+      topPVal.textContent = parseFloat(topPRange.value).toFixed(2);
     });
     beamRange.addEventListener("input", () => {
       beamVal.textContent = beamRange.value;

@@ -181,6 +181,13 @@ fn dispatch_count(elems: usize) -> u32 {
     (elems as u32).div_ceil(WORKGROUP_SIZE).max(1)
 }
 
+fn dispatch_2d_16(rows: usize, cols: usize) -> (u32, u32) {
+    (
+        (cols as u32).div_ceil(16).max(1),
+        (rows as u32).div_ceil(16).max(1),
+    )
+}
+
 fn create_rw_buf(device: &wgpu::Device, label: &str, count: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -969,13 +976,15 @@ impl GpuGptTrainer {
                 pass.set_bind_group(0, &bg.norm1.fwd, &[]);
                 pass.dispatch_workgroups(dispatch_count(total_tokens), 1, 1);
 
+                let (gx, gy) = dispatch_2d_16(total_tokens, self.d_model);
+                
                 pass.set_pipeline(&self.pipelines.linear_fwd);
                 pass.set_bind_group(0, &bg.q.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
                 pass.set_bind_group(0, &bg.k.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
                 pass.set_bind_group(0, &bg.v.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
 
                 pass.set_pipeline(&self.pipelines.attn_fwd);
                 pass.set_bind_group(0, &bg.attn_fwd, &[]);
@@ -983,7 +992,7 @@ impl GpuGptTrainer {
 
                 pass.set_pipeline(&self.pipelines.linear_fwd);
                 pass.set_bind_group(0, &bg.out_proj.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
 
                 pass.set_pipeline(&self.pipelines.add_two);
                 pass.set_bind_group(0, &bg.add_h1, &[]);
@@ -993,9 +1002,10 @@ impl GpuGptTrainer {
                 pass.set_bind_group(0, &bg.norm2.fwd, &[]);
                 pass.dispatch_workgroups(dispatch_count(total_tokens), 1, 1);
 
+                let (ff_gx, ff_gy) = dispatch_2d_16(total_tokens, self.d_ff);
                 pass.set_pipeline(&self.pipelines.linear_fwd);
                 pass.set_bind_group(0, &bg.fc1.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(ff_elems), 1, 1);
+                pass.dispatch_workgroups(ff_gx, ff_gy, 1);
 
                 pass.set_pipeline(&self.pipelines.gelu_fwd);
                 pass.set_bind_group(0, &bg.gelu_fwd, &[]);
@@ -1003,7 +1013,7 @@ impl GpuGptTrainer {
 
                 pass.set_pipeline(&self.pipelines.linear_fwd);
                 pass.set_bind_group(0, &bg.fc2.fwd, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(gx, gy, 1);
 
                 pass.set_pipeline(&self.pipelines.add_two);
                 pass.set_bind_group(0, &bg.add_out, &[]);
@@ -1015,9 +1025,11 @@ impl GpuGptTrainer {
             pass.set_bind_group(0, &self.final_norm_bgs.fwd, &[]);
             pass.dispatch_workgroups(dispatch_count(total_tokens), 1, 1);
 
+            let (lm_gx, lm_gy) = dispatch_2d_16(total_tokens, self.vocab_size);
+
             pass.set_pipeline(&self.pipelines.linear_fwd);
             pass.set_bind_group(0, &self.lm_head_bgs.fwd, &[]);
-            pass.dispatch_workgroups(dispatch_count(total_tokens * self.vocab_size), 1, 1);
+            pass.dispatch_workgroups(lm_gx, lm_gy, 1);
 
             pass.set_pipeline(&self.pipelines.ce_fwd_bwd);
             pass.set_bind_group(0, &self.ce_bg, &[]);
@@ -1028,15 +1040,18 @@ impl GpuGptTrainer {
             pass.dispatch_workgroups(1, 1, 1);
 
             // 4. LM head + final norm backward
+            let (lmw_gx, lmw_gy) = dispatch_2d_16(self.d_model, self.vocab_size);
+            let (td_gx, td_gy) = dispatch_2d_16(total_tokens, self.d_model);
+
             pass.set_pipeline(&self.pipelines.linear_bwd_w);
             pass.set_bind_group(0, &self.lm_head_bgs.bwd_w, &[]);
-            pass.dispatch_workgroups(dispatch_count(self.d_model * self.vocab_size), 1, 1);
+            pass.dispatch_workgroups(lmw_gx, lmw_gy, 1);
             pass.set_pipeline(&self.pipelines.linear_bwd_b);
             pass.set_bind_group(0, &self.lm_head_bgs.bwd_b, &[]);
             pass.dispatch_workgroups(dispatch_count(self.vocab_size), 1, 1);
             pass.set_pipeline(&self.pipelines.linear_bwd_x);
             pass.set_bind_group(0, &self.lm_head_bgs.bwd_x, &[]);
-            pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+            pass.dispatch_workgroups(td_gx, td_gy, 1);
 
             pass.set_pipeline(&self.pipelines.norm_bwd_scale);
             pass.set_bind_group(0, &self.final_norm_bgs.bwd_scale, &[]);
@@ -1046,17 +1061,21 @@ impl GpuGptTrainer {
             pass.dispatch_workgroups(dispatch_count(total_tokens), 1, 1);
 
             // 5. Transformer blocks backward
+            let (fd_gx, fd_gy) = dispatch_2d_16(self.d_ff, self.d_model);
+            let (df_gx, df_gy) = dispatch_2d_16(self.d_model, self.d_ff);
+            let (tf_gx, tf_gy) = dispatch_2d_16(total_tokens, self.d_ff);
+            let (dd_gx, dd_gy) = dispatch_2d_16(self.d_model, self.d_model);
             for bg in self.block_bgs.iter().rev() {
                 // FFN backward
                 pass.set_pipeline(&self.pipelines.linear_bwd_w);
                 pass.set_bind_group(0, &bg.fc2.bwd_w, &[]);
-                pass.dispatch_workgroups(dispatch_count(self.d_ff * self.d_model), 1, 1);
+                pass.dispatch_workgroups(fd_gx, fd_gy, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_b);
                 pass.set_bind_group(0, &bg.fc2.bwd_b, &[]);
                 pass.dispatch_workgroups(dispatch_count(self.d_model), 1, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_x);
                 pass.set_bind_group(0, &bg.fc2.bwd_x, &[]);
-                pass.dispatch_workgroups(dispatch_count(ff_elems), 1, 1);
+                pass.dispatch_workgroups(tf_gx, tf_gy, 1);
 
                 pass.set_pipeline(&self.pipelines.gelu_bwd);
                 pass.set_bind_group(0, &bg.gelu_bwd, &[]);
@@ -1064,13 +1083,13 @@ impl GpuGptTrainer {
 
                 pass.set_pipeline(&self.pipelines.linear_bwd_w);
                 pass.set_bind_group(0, &bg.fc1.bwd_w, &[]);
-                pass.dispatch_workgroups(dispatch_count(self.d_model * self.d_ff), 1, 1);
+                pass.dispatch_workgroups(df_gx, df_gy, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_b);
                 pass.set_bind_group(0, &bg.fc1.bwd_b, &[]);
                 pass.dispatch_workgroups(dispatch_count(self.d_ff), 1, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_x);
                 pass.set_bind_group(0, &bg.fc1.bwd_x, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(td_gx, td_gy, 1);
 
                 pass.set_pipeline(&self.pipelines.norm_bwd_scale);
                 pass.set_bind_group(0, &bg.norm2.bwd_scale, &[]);
@@ -1086,13 +1105,13 @@ impl GpuGptTrainer {
                 // Attention backward
                 pass.set_pipeline(&self.pipelines.linear_bwd_w);
                 pass.set_bind_group(0, &bg.out_proj.bwd_w, &[]);
-                pass.dispatch_workgroups(dispatch_count(self.d_model * self.d_model), 1, 1);
+                pass.dispatch_workgroups(dd_gx, dd_gy, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_b);
                 pass.set_bind_group(0, &bg.out_proj.bwd_b, &[]);
                 pass.dispatch_workgroups(dispatch_count(self.d_model), 1, 1);
                 pass.set_pipeline(&self.pipelines.linear_bwd_x);
                 pass.set_bind_group(0, &bg.out_proj.bwd_x, &[]);
-                pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                pass.dispatch_workgroups(td_gx, td_gy, 1);
 
                 pass.set_pipeline(&self.pipelines.attn_bwd_q);
                 pass.set_bind_group(0, &bg.attn_bwd_q, &[]);
@@ -1105,13 +1124,13 @@ impl GpuGptTrainer {
                 for lin in [&bg.q, &bg.k, &bg.v] {
                     pass.set_pipeline(&self.pipelines.linear_bwd_w);
                     pass.set_bind_group(0, &lin.bwd_w, &[]);
-                    pass.dispatch_workgroups(dispatch_count(self.d_model * self.d_model), 1, 1);
+                    pass.dispatch_workgroups(dd_gx, dd_gy, 1);
                     pass.set_pipeline(&self.pipelines.linear_bwd_b);
                     pass.set_bind_group(0, &lin.bwd_b, &[]);
                     pass.dispatch_workgroups(dispatch_count(self.d_model), 1, 1);
                     pass.set_pipeline(&self.pipelines.linear_bwd_x);
                     pass.set_bind_group(0, &lin.bwd_x, &[]);
-                    pass.dispatch_workgroups(dispatch_count(d_elems), 1, 1);
+                    pass.dispatch_workgroups(td_gx, td_gy, 1);
                 }
 
                 pass.set_pipeline(&self.pipelines.add_three);

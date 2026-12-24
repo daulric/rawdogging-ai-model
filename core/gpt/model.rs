@@ -236,6 +236,30 @@ impl GptModel {
         Ok(total_loss * inv_seq)
     }
 
+    pub fn sequence_loss(
+        &self,
+        inputs: &[usize],
+        targets: &[usize],
+    ) -> Result<f64, &'static str> {
+        let seq_len = inputs.len();
+        if seq_len == 0 || seq_len != targets.len() || seq_len > self.context {
+            return Err("invalid sequence length for sequence_loss");
+        }
+        let x = self.embed_context(inputs);
+        let h = self.transformer.forward(&x, seq_len)?;
+        let logits = self.lm_head.forward(&h, seq_len)?;
+        let mut total_loss = 0.0;
+        for t in 0..seq_len {
+            let base = t * self.vocab_size;
+            let row = &logits[base..base + self.vocab_size];
+            let max_logit = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let sum_exp: f64 = row.iter().map(|v| (v - max_logit).exp()).sum();
+            let log_prob = (row[targets[t]] - max_logit) - sum_exp.max(1e-12).ln();
+            total_loss += -log_prob;
+        }
+        Ok(total_loss / seq_len as f64)
+    }
+
     pub fn generate(
         &self,
         vocab: &Vocab,
@@ -243,33 +267,81 @@ impl GptModel {
         steps: usize,
         temperature: f64,
     ) -> Result<String, &'static str> {
+        self.generate_top_p(vocab, seed, steps, temperature, 0.9, false)
+    }
+
+    /// Generates text using temperature + top-p (nucleus) sampling. When `stop_at_sentence`
+    /// is true, stops as soon as `.`, `?`, `!`, or `\n` is generated after the seed.
+    pub fn generate_top_p(
+        &self,
+        vocab: &Vocab,
+        seed: &str,
+        max_steps: usize,
+        temperature: f64,
+        top_p: f64,
+        stop_at_sentence: bool,
+    ) -> Result<String, &'static str> {
         let mut ids = vocab.encode(seed);
         if ids.is_empty() {
             ids.push(vocab.fallback_id);
         }
+        let seed_len = ids.len();
 
-        for _ in 0..steps {
+        for _ in 0..max_steps {
             let logits = self.next_logits(&ids)?;
-            ids.push(sample(&logits, temperature));
+            let next_id = sample_top_p(&logits, temperature, top_p);
+            ids.push(next_id);
+            if stop_at_sentence && ids.len() > seed_len {
+                if let Some(&ch) = vocab.chars.get(next_id) {
+                    if matches!(ch, '.' | '?' | '!' | '\n') {
+                        break;
+                    }
+                }
+            }
         }
         Ok(vocab.decode(&ids))
     }
 }
 
-pub fn sample(logits: &[f64], temperature: f64) -> usize {
+pub fn sample_top_p(logits: &[f64], temperature: f64, top_p: f64) -> usize {
     let temperature = temperature.max(1e-6);
+    let top_p = top_p.clamp(0.05, 1.0);
     let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = logits
+    let mut probs: Vec<(usize, f64)> = logits
         .iter()
-        .map(|logit| ((logit - max_logit) / temperature).exp())
+        .enumerate()
+        .map(|(i, &l)| (i, ((l - max_logit) / temperature).exp()))
         .collect();
-    let total: f64 = weights.iter().sum();
-    let mut draw = rand::rng().random_range(0.0..total);
-    for (index, weight) in weights.iter().enumerate() {
-        if draw < *weight {
-            return index;
-        }
-        draw -= weight;
+    let total: f64 = probs.iter().map(|(_, p)| *p).sum();
+    if total <= 0.0 {
+        return 0;
     }
-    weights.len() - 1
+    for (_, p) in &mut probs {
+        *p /= total;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut cumulative = 0.0;
+    let mut cutoff = probs.len();
+    for (idx, (_, p)) in probs.iter().enumerate() {
+        cumulative += *p;
+        if cumulative >= top_p {
+            cutoff = idx + 1;
+            break;
+        }
+    }
+    let kept = &probs[..cutoff.max(1)];
+    let kept_sum: f64 = kept.iter().map(|(_, p)| *p).sum();
+    let mut draw = rand::rng().random_range(0.0..kept_sum);
+    for &(token_id, p) in kept {
+        if draw < p {
+            return token_id;
+        }
+        draw -= p;
+    }
+    kept[kept.len() - 1].0
+}
+
+pub fn sample(logits: &[f64], temperature: f64) -> usize {
+    sample_top_p(logits, temperature, 1.0)
 }
