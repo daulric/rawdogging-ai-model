@@ -5,3 +5,4 @@ pub mod gpu;
 pub mod run;
 pub mod layers;
 pub mod optimizer;
+pub mod transformer;

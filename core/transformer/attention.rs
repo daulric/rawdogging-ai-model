@@ -1,0 +1,97 @@
+use crate::core::layers::linear::Linear;
+use crate::core::transformer::{ build_casual_mask, TransformerConfig };
+
+#[derive(Clone, Debug)]
+pub struct MultiHeadAttention {
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub causal: bool,
+    pub q_proj: Linear,
+    pub k_proj: Linear,
+    pub v_proj: Linear,
+    pub out_proj: Linear,
+}
+
+impl MultiHeadAttention {
+    pub fn new(cfg: &TransformerConfig, lr: f64) -> Result<Self, &'static str> {
+        let head_dim = cfg.head_dim()?;
+        
+        return Ok(Self {
+            d_model: cfg.d_model,
+            n_heads: cfg.n_heads,
+            head_dim,
+            causal: cfg.causal,
+            q_proj: Linear::new(cfg.d_model, cfg.d_model)?,
+            k_proj: Linear::new(cfg.d_model, cfg.d_model)?,
+            v_proj: Linear::new(cfg.d_model, cfg.d_model)?,
+            out_proj: Linear::new(cfg.d_model, cfg.d_model)?,
+        })
+    }
+
+    /// `x` is row-major `[seq_len, d_model]`.
+    pub fn forward(&self, x: &[f64], seq_len: usize) -> Result<Vec<f64>, &'static str> {
+        if x.len() != seq_len * self.d_model {
+            return Err("MultiHeadAttention::forward input shape mismatch");
+        }
+
+        let q = self.q_proj.forward(x, seq_len)?;
+        let k = self.k_proj.forward(x, seq_len)?;
+        let v = self.v_proj.forward(x, seq_len)?;
+
+        let mask = if self.causal {
+            Some(build_causal_mask(seq_len))
+        } else {
+            None
+        };
+
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let mut concat = vec![0.0; seq_len * self.d_model];
+
+        for h in 0..self.n_heads {
+            let h_off = h * self.head_dim;
+            let mut scores = vec![0.0; seq_len * seq_len];
+
+            for i in 0..seq_len {
+                let mut max_s = f64::NEG_INFINITY;
+                for j in 0..seq_len {
+                    let mut dot = 0.0;
+                    for d in 0..self.head_dim {
+                        let qi = q[i * self.d_model + h_off + d];
+                        let kj = k[j * self.d_model + h_off + d];
+                        dot += qi * kj;
+                    }
+                    let mut s = dot * scale;
+                    if let Some(ref m) = mask {
+                        s += m[i * seq_len + j];
+                    }
+                    scores[i * seq_len + j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+
+                let mut sum_exp = 0.0;
+                for j in 0..seq_len {
+                    let e = (scores[i * seq_len + j] - max_s).exp();
+                    scores[i * seq_len + j] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+                for j in 0..seq_len {
+                    scores[i * seq_len + j] *= inv_sum;
+                }
+
+                for j in 0..seq_len {
+                    let w = scores[i * seq_len + j];
+                    for d in 0..self.head_dim {
+                        concat[i * self.d_model + h_off + d] +=
+                            w * v[j * self.d_model + h_off + d];
+                    }
+                }
+            }
+        }
+
+        self.out_proj.forward(&concat, seq_len)
+    }
+}
