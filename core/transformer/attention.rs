@@ -1,5 +1,5 @@
 use crate::core::layers::linear::Linear;
-use crate::core::transformer::{ build_casual_mask, TransformerConfig };
+use crate::core::transformer::{build_causal_mask, TransformerConfig};
 
 #[derive(Clone, Debug)]
 pub struct MultiHeadAttention {
@@ -14,7 +14,7 @@ pub struct MultiHeadAttention {
 }
 
 impl MultiHeadAttention {
-    pub fn new(cfg: &TransformerConfig, lr: f64) -> Result<Self, &'static str> {
+    pub fn new(cfg: &TransformerConfig) -> Result<Self, &'static str> {
         let head_dim = cfg.head_dim()?;
         
         return Ok(Self {
@@ -54,6 +54,7 @@ impl MultiHeadAttention {
 
             for i in 0..seq_len {
                 let mut max_s = f64::NEG_INFINITY;
+                
                 for j in 0..seq_len {
                     let mut dot = 0.0;
                     for d in 0..self.head_dim {
@@ -72,12 +73,15 @@ impl MultiHeadAttention {
                 }
 
                 let mut sum_exp = 0.0;
+
                 for j in 0..seq_len {
                     let e = (scores[i * seq_len + j] - max_s).exp();
                     scores[i * seq_len + j] = e;
                     sum_exp += e;
                 }
+
                 let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
                 for j in 0..seq_len {
                     scores[i * seq_len + j] *= inv_sum;
                 }
@@ -92,6 +96,6 @@ impl MultiHeadAttention {
             }
         }
 
-        self.out_proj.forward(&concat, seq_len)
+        return self.out_proj.forward(&concat, seq_len)
     }
 }

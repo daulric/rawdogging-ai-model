@@ -2,13 +2,20 @@
 
 pub mod norm;
 pub mod attention;
+pub mod ffn;
+pub mod block;
+
+pub use attention::MultiHeadAttention;
+pub use block::TransformerBlock;
+pub use ffn::FeedForward;
+pub use norm::RmsNorm;
 
 #[derive(Debug, Clone)]
 pub struct TransformerConfig {
     pub d_model: usize,
     pub n_heads: usize,
     pub d_ff: usize,
-    pub casual: bool,
+    pub causal: bool,
     pub eps: f64,
 }
 
@@ -32,11 +39,11 @@ impl TransformerConfig {
     }
 }
 
-pub(crate) fn build_casual_mask(seq_len: usize) -> Vec<f64> {
+pub(crate) fn build_causal_mask(seq_len: usize) -> Vec<f64> {
     let mut mask = vec![0.0; seq_len * seq_len];
 
     for i in 0..seq_len {
-        for j in (i +1)..seq_len {
+        for j in (i + 1)..seq_len {
             mask[i * seq_len + j] = f64::NEG_INFINITY;
         }
     }
