@@ -9,4 +9,17 @@ we created the optimizers that improved models weights and their accuracy.
 we now have to create a transformer for text generation and stuff like that.
 
 
-we used https://data.mendeley.com/datasets/jnb2xp9m4r/2 to get sentences for text generation
+we used https://data.mendeley.com/datasets/jnb2xp9m4r/2 to get sentences for text generation and more
+https://wortschatz.uni-leipzig.de/en/download/English is used as well.
+https://www.gutenberg.org/cache/epub
+https://norvig.com/big.txt
+
+code to extract the text dataset
+mkdir -p ~/Downloads/corpus_txt && cd ~/Downloads/corpus_txt && \
+curl -fsSL "https://norvig.com/big.txt" -o big.txt && \
+for id in 84 1342 1661 2701 11 1952 98 2542 174 345; do
+  curl -fsSL "https://www.gutenberg.org/cache/epub/${id}/pg${id}.txt" -o "pg${id}.txt" || true
+  sleep 1
+done && \
+{ for f in *.txt; do [ "$f" = "merged_english.txt" ] && continue; cat "$f"; printf '\n'; done; } > merged_english.txt && \
+ls -lh merged_english.txt && wc -l merged_english.txt

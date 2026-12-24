@@ -467,11 +467,21 @@
   </div>
 
   <script>
-    const WORD_BREAKS = new Set([" ", "\n", ".", ",", "!", "?", ";", ":", "-", "(", ")", "\""]);
+    const WORD_BREAKS_LIST = [" ", "\n", ".", ",", "!", "?", ";", ":", "-", "(", ")", "\""];
+    const WORD_BREAKS = new Set(WORD_BREAKS_LIST);
 
     let model = null;
+    let modelMeta = null;
+    let modelVocab = null;
+    let worker = null;
+    let workerBusy = false;
+    let pendingJob = null;
+    let reqSeq = 0;
     let currentSuggestions = [];
     let debounceTimer = null;
+    let lastMirrorValue = "";
+    let lastMirrorGhost = "";
+    let lastTypedValue = "";
 
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
@@ -495,16 +505,33 @@
     const maxWordRange = document.getElementById("maxWordRange");
     const maxWordVal = document.getElementById("maxWordVal");
 
-    function toF64(arr) {
-      return Float64Array.from(arr);
+    function createGptEngine(wordBreakChars) {
+      const WORD_BREAKS = new Set(wordBreakChars);
+
+    function toF32(arr) {
+      return Float32Array.from(arr);
     }
 
+    /**
+     * Converts row-major [inF, outF] weights into transposed [outF, inF] Float32Array
+     * so every output neuron dot product reads contiguous memory.
+     */
     function parseLinear(l) {
+      const inF = l.in_features;
+      const outF = l.out_features;
+      const src = l.weights;
+      const weightsT = new Float32Array(outF * inF);
+      for (let i = 0; i < inF; i++) {
+        const srcRow = i * outF;
+        for (let o = 0; o < outF; o++) {
+          weightsT[o * inF + i] = src[srcRow + o];
+        }
+      }
       return {
-        inFeatures: l.in_features,
-        outFeatures: l.out_features,
-        weights: toF64(l.weights),
-        biases: toF64(l.biases),
+        inFeatures: inF,
+        outFeatures: outF,
+        weightsT,
+        biases: toF32(l.biases),
       };
     }
 
@@ -512,7 +539,35 @@
       return {
         dim: n.dim,
         eps: n.eps,
-        scale: toF64(n.scale),
+        scale: toF32(n.scale),
+      };
+    }
+
+    function createScratch(cfg) {
+      const d = cfg.d_model;
+      const ff = cfg.d_ff;
+      const ctx = cfg.context;
+      const v = cfg.vocab_size;
+      const nLayers = cfg.n_layers;
+      return {
+        h: new Float32Array(d),
+        n1: new Float32Array(d),
+        q: new Float32Array(d),
+        k: new Float32Array(d),
+        v: new Float32Array(d),
+        concat: new Float32Array(d),
+        attnOut: new Float32Array(d),
+        n2: new Float32Array(d),
+        ffnH: new Float32Array(ff),
+        ffnOut: new Float32Array(d),
+        logits: new Float32Array(v),
+        probs: new Float32Array(v),
+        scores: new Float32Array(ctx),
+        // Reusable incremental cache for the typed prompt (single sequence)
+        promptIds: [],
+        promptK: Array.from({ length: nLayers }, () => new Float32Array(ctx * d)),
+        promptV: Array.from({ length: nLayers }, () => new Float32Array(ctx * d)),
+        promptLogits: new Float32Array(v),
       };
     }
 
@@ -550,27 +605,29 @@
       const parsed = {
         cfg,
         headDim,
+        attnScale: 1.0 / Math.sqrt(headDim),
         vocab,
         charToId,
         fallbackId,
-        tokenEmbedding: toF64(raw.token_embedding),
-        posEmbedding: toF64(raw.pos_embedding),
+        tokenEmbedding: toF32(raw.token_embedding),
+        posEmbedding: toF32(raw.pos_embedding),
         blocks,
         finalNorm: parseNorm(raw.final_norm),
         lmHead: parseLinear(raw.lm_head),
+        scratch: createScratch(cfg),
       };
 
       let paramCount =
         parsed.tokenEmbedding.length +
         parsed.posEmbedding.length +
         parsed.finalNorm.scale.length +
-        parsed.lmHead.weights.length +
+        parsed.lmHead.weightsT.length +
         parsed.lmHead.biases.length;
 
       for (const b of parsed.blocks) {
         paramCount += b.norm1.scale.length + b.norm2.scale.length;
         for (const l of [b.attn.qProj, b.attn.kProj, b.attn.vProj, b.attn.outProj, b.ffn.fc1, b.ffn.fc2]) {
-          paramCount += l.weights.length + l.biases.length;
+          paramCount += l.weightsT.length + l.biases.length;
         }
       }
       parsed.paramCount = paramCount;
@@ -586,166 +643,619 @@
       return ids;
     }
 
-    function linearForward(layer, x, batch) {
+    /**
+     * Contiguous single-token matrix-vector multiply: out = W_T * x + b
+     * Inner loop is unrolled by 4 for V8 TurboFan speed.
+     */
+    function matVec(layer, x, out) {
       const inF = layer.inFeatures;
       const outF = layer.outFeatures;
-      const w = layer.weights;
+      const w = layer.weightsT;
       const b = layer.biases;
-      const out = new Float64Array(batch * outF);
+      const limit = inF & ~3;
 
-      for (let t = 0; t < batch; t++) {
-        const xOff = t * inF;
-        const yOff = t * outF;
-        for (let o = 0; o < outF; o++) {
-          let acc = b[o];
-          for (let i = 0; i < inF; i++) {
-            acc += x[xOff + i] * w[i * outF + o];
-          }
-          out[yOff + o] = acc;
+      for (let o = 0; o < outF; o++) {
+        const wOff = o * inF;
+        let acc0 = b[o];
+        let acc1 = 0;
+        let acc2 = 0;
+        let acc3 = 0;
+        let i = 0;
+        for (; i < limit; i += 4) {
+          acc0 += w[wOff + i] * x[i];
+          acc1 += w[wOff + i + 1] * x[i + 1];
+          acc2 += w[wOff + i + 2] * x[i + 2];
+          acc3 += w[wOff + i + 3] * x[i + 3];
         }
+        let acc = (acc0 + acc1) + (acc2 + acc3);
+        for (; i < inF; i++) {
+          acc += w[wOff + i] * x[i];
+        }
+        out[o] = acc;
       }
-      return out;
     }
 
-    function rmsNormForward(norm, x, tokens) {
+    function rmsNormVec(norm, x, out) {
       const dim = norm.dim;
-      const invDim = 1.0 / dim;
-      const eps = norm.eps;
       const scale = norm.scale;
-      const out = new Float64Array(x.length);
-
-      for (let t = 0; t < tokens; t++) {
-        const off = t * dim;
-        let meanSq = 0.0;
-        for (let d = 0; d < dim; d++) {
-          const v = x[off + d];
-          meanSq += v * v;
-        }
-        const invRms = 1.0 / Math.sqrt(meanSq * invDim + eps);
-        for (let d = 0; d < dim; d++) {
-          out[off + d] = x[off + d] * invRms * scale[d];
-        }
+      let meanSq = 0;
+      for (let d = 0; d < dim; d++) {
+        const v = x[d];
+        meanSq += v * v;
       }
-      return out;
+      const invRms = 1.0 / Math.sqrt(meanSq / dim + norm.eps);
+      for (let d = 0; d < dim; d++) {
+        out[d] = x[d] * invRms * scale[d];
+      }
     }
 
-    function attentionForward(m, attn, x, seqLen) {
+    function geluInPlace(x, len) {
+      for (let i = 0; i < len; i++) {
+        const v = x[i];
+        const c = 0.7978845608 * (v + 0.044715 * v * v * v);
+        const clamped = c > 15 ? 15 : c < -15 ? -15 : c;
+        x[i] = 0.5 * v * (1.0 + Math.tanh(clamped));
+      }
+    }
+
+    /**
+     * Runs one single token at `pos` through all transformer blocks using a flat KV-cache.
+     * `kCaches[l]` / `vCaches[l]` store `[ctx, dModel]` and this writes row `pos`.
+     * Writes final logits into `outLogits` when `computeLogits` is true.
+     */
+    function forwardOneTokenFlat(m, tokenId, pos, kCaches, vCaches, computeLogits, outLogits) {
+      const s = m.scratch;
       const dModel = m.cfg.d_model;
       const nHeads = m.cfg.n_heads;
       const headDim = m.headDim;
-      const causal = m.cfg.causal;
-      const scale = 1.0 / Math.sqrt(headDim);
+      const scale = m.attnScale;
+      const h = s.h;
+      const tokOff = tokenId * dModel;
+      const posOff = pos * dModel;
 
-      const q = linearForward(attn.qProj, x, seqLen);
-      const k = linearForward(attn.kProj, x, seqLen);
-      const v = linearForward(attn.vProj, x, seqLen);
-      const concat = new Float64Array(seqLen * dModel);
-      const rowScores = new Float64Array(seqLen);
+      for (let d = 0; d < dModel; d++) {
+        h[d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
+      }
 
-      for (let h = 0; h < nHeads; h++) {
-        const hOff = h * headDim;
-        for (let i = 0; i < seqLen; i++) {
-          const limit = causal ? i + 1 : seqLen;
+      const seqLen = pos + 1;
+      const scores = s.scores;
+
+      for (let l = 0; l < m.blocks.length; l++) {
+        const block = m.blocks[l];
+        const kCache = kCaches[l];
+        const vCache = vCaches[l];
+
+        rmsNormVec(block.norm1, h, s.n1);
+        matVec(block.attn.qProj, s.n1, s.q);
+        matVec(block.attn.kProj, s.n1, s.k);
+        matVec(block.attn.vProj, s.n1, s.v);
+
+        kCache.set(s.k, posOff);
+        vCache.set(s.v, posOff);
+
+        const q = s.q;
+        const concat = s.concat;
+        concat.fill(0);
+
+        for (let hd = 0; hd < nHeads; hd++) {
+          const hOff = hd * headDim;
           let maxS = -Infinity;
-          for (let j = 0; j < limit; j++) {
-            let dot = 0.0;
-            const qiOff = i * dModel + hOff;
-            const kjOff = j * dModel + hOff;
+          for (let j = 0; j < seqLen; j++) {
+            const kOff = j * dModel + hOff;
+            let dot = 0;
             for (let d = 0; d < headDim; d++) {
-              dot += q[qiOff + d] * k[kjOff + d];
+              dot += q[hOff + d] * kCache[kOff + d];
             }
-            const s = dot * scale;
-            rowScores[j] = s;
-            if (s > maxS) maxS = s;
+            const sc = dot * scale;
+            scores[j] = sc;
+            if (sc > maxS) maxS = sc;
           }
 
-          let sumExp = 0.0;
-          for (let j = 0; j < limit; j++) {
-            const e = Math.exp(rowScores[j] - maxS);
-            rowScores[j] = e;
+          let sumExp = 0;
+          for (let j = 0; j < seqLen; j++) {
+            const e = Math.exp(scores[j] - maxS);
+            scores[j] = e;
             sumExp += e;
           }
-          const invSum = sumExp > 0 ? 1.0 / sumExp : 0.0;
+          const invSum = sumExp > 0 ? 1.0 / sumExp : 0;
 
-          const outOff = i * dModel + hOff;
-          for (let j = 0; j < limit; j++) {
-            const w = rowScores[j] * invSum;
-            const vjOff = j * dModel + hOff;
+          for (let j = 0; j < seqLen; j++) {
+            const w = scores[j] * invSum;
+            const vOff = j * dModel + hOff;
             for (let d = 0; d < headDim; d++) {
-              concat[outOff + d] += w * v[vjOff + d];
+              concat[hOff + d] += w * vCache[vOff + d];
             }
           }
         }
+
+        matVec(block.attn.outProj, concat, s.attnOut);
+        for (let d = 0; d < dModel; d++) {
+          h[d] += s.attnOut[d];
+        }
+
+        rmsNormVec(block.norm2, h, s.n2);
+        matVec(block.ffn.fc1, s.n2, s.ffnH);
+        geluInPlace(s.ffnH, m.cfg.d_ff);
+        matVec(block.ffn.fc2, s.ffnH, s.ffnOut);
+        for (let d = 0; d < dModel; d++) {
+          h[d] += s.ffnOut[d];
+        }
       }
 
-      return linearForward(attn.outProj, concat, seqLen);
+      if (computeLogits) {
+        rmsNormVec(m.finalNorm, h, s.n1);
+        matVec(m.lmHead, s.n1, outLogits);
+      }
     }
 
-    function ffnForward(ffn, x, seqLen) {
-      const h = linearForward(ffn.fc1, x, seqLen);
-      for (let i = 0; i < h.length; i++) {
-        const v = h[i];
-        const c = 0.7978845608 * (v + 0.044715 * v * v * v);
-        h[i] = 0.5 * v * (1.0 + Math.tanh(c));
+    /**
+     * Incrementally syncs the reusable prompt KV-cache to `ids` (windowed to `cfg.context`).
+     * Typing 1 new character only computes 1 token step instead of re-reading the entire prompt.
+     */
+    function syncPromptCache(m, rawIds, maxPrefixLen) {
+      const ctx = m.cfg.context;
+      const limit = maxPrefixLen ? Math.min(ctx, Math.max(1, maxPrefixLen)) : ctx;
+      const start = Math.max(0, rawIds.length - limit);
+      const ids = start === 0 ? rawIds : rawIds.slice(start);
+      const s = m.scratch;
+      const prev = s.promptIds;
+
+      let common = 0;
+      const minLen = Math.min(prev.length, ids.length);
+      while (common < minLen && prev[common] === ids[common]) {
+        common++;
       }
-      return linearForward(ffn.fc2, h, seqLen);
+
+      // If exact match and already computed, return cached logits in O(1).
+      if (common === ids.length && prev.length === ids.length && ids.length > 0) {
+        return { ids, logits: s.promptLogits };
+      }
+
+      for (let pos = common; pos < ids.length; pos++) {
+        const isLast = pos === ids.length - 1;
+        forwardOneTokenFlat(
+          m,
+          ids[pos],
+          pos,
+          s.promptK,
+          s.promptV,
+          isLast,
+          s.promptLogits
+        );
+      }
+      s.promptIds = ids.slice();
+      return { ids, logits: s.promptLogits };
+    }
+
+    /**
+     * Single-token forward pass using a shared read-only prefix KV-cache plus a tiny
+     * copy-on-branch tree KV pool so beam search never copies prefix buffers.
+     */
+    function forwardOneTokenTree(m, tokenId, pos, prefixLen, prefixK, prefixV, suffixK, suffixV, nodeIdx, path, outLogits) {
+      const s = m.scratch;
+      const dModel = m.cfg.d_model;
+      const nHeads = m.cfg.n_heads;
+      const headDim = m.headDim;
+      const scale = m.attnScale;
+      const h = s.h;
+      const tokOff = tokenId * dModel;
+      const posOff = pos * dModel;
+
+      for (let d = 0; d < dModel; d++) {
+        h[d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
+      }
+
+      const scores = s.scores;
+      const suffixCount = path.length; // includes current nodeIdx at end
+      const nodeOff = nodeIdx * dModel;
+
+      for (let l = 0; l < m.blocks.length; l++) {
+        const block = m.blocks[l];
+        const pk = prefixK[l];
+        const pv = prefixV[l];
+        const sk = suffixK[l];
+        const sv = suffixV[l];
+
+        rmsNormVec(block.norm1, h, s.n1);
+        matVec(block.attn.qProj, s.n1, s.q);
+        matVec(block.attn.kProj, s.n1, s.k);
+        matVec(block.attn.vProj, s.n1, s.v);
+
+        sk.set(s.k, nodeOff);
+        sv.set(s.v, nodeOff);
+
+        const q = s.q;
+        const concat = s.concat;
+        concat.fill(0);
+
+        for (let hd = 0; hd < nHeads; hd++) {
+          const hOff = hd * headDim;
+          let maxS = -Infinity;
+
+          // Attend over contiguous cached prefix [0..prefixLen)
+          for (let j = 0; j < prefixLen; j++) {
+            const kOff = j * dModel + hOff;
+            let dot = 0;
+            for (let d = 0; d < headDim; d++) {
+              dot += q[hOff + d] * pk[kOff + d];
+            }
+            const sc = dot * scale;
+            scores[j] = sc;
+            if (sc > maxS) maxS = sc;
+          }
+
+          // Attend over branched suffix nodes along this beam's ancestry
+          for (let p = 0; p < suffixCount; p++) {
+            const kOff = path[p] * dModel + hOff;
+            let dot = 0;
+            for (let d = 0; d < headDim; d++) {
+              dot += q[hOff + d] * sk[kOff + d];
+            }
+            const sc = dot * scale;
+            const sIdx = prefixLen + p;
+            scores[sIdx] = sc;
+            if (sc > maxS) maxS = sc;
+          }
+
+          const totalLen = prefixLen + suffixCount;
+          let sumExp = 0;
+          for (let j = 0; j < totalLen; j++) {
+            const e = Math.exp(scores[j] - maxS);
+            scores[j] = e;
+            sumExp += e;
+          }
+          const invSum = sumExp > 0 ? 1.0 / sumExp : 0;
+
+          for (let j = 0; j < prefixLen; j++) {
+            const w = scores[j] * invSum;
+            const vOff = j * dModel + hOff;
+            for (let d = 0; d < headDim; d++) {
+              concat[hOff + d] += w * pv[vOff + d];
+            }
+          }
+          for (let p = 0; p < suffixCount; p++) {
+            const w = scores[prefixLen + p] * invSum;
+            const vOff = path[p] * dModel + hOff;
+            for (let d = 0; d < headDim; d++) {
+              concat[hOff + d] += w * sv[vOff + d];
+            }
+          }
+        }
+
+        matVec(block.attn.outProj, concat, s.attnOut);
+        for (let d = 0; d < dModel; d++) {
+          h[d] += s.attnOut[d];
+        }
+
+        rmsNormVec(block.norm2, h, s.n2);
+        matVec(block.ffn.fc1, s.n2, s.ffnH);
+        geluInPlace(s.ffnH, m.cfg.d_ff);
+        matVec(block.ffn.fc2, s.ffnH, s.ffnOut);
+        for (let d = 0; d < dModel; d++) {
+          h[d] += s.ffnOut[d];
+        }
+      }
+
+      rmsNormVec(m.finalNorm, h, s.n1);
+      matVec(m.lmHead, s.n1, outLogits);
+    }
+
+    /**
+     * Batched contiguous matmul: out[b, o] = sum_i W_T[o, i] * x[b, i] + bias[o].
+     * Each weight row W_T[o, :] is read from memory ONCE across all `batch` beams,
+     * eliminating ~8-10x redundant DRAM/L2 traffic during beam search.
+     */
+    function matMulBatch(layer, x, batch, out) {
+      const inF = layer.inFeatures;
+      const outF = layer.outFeatures;
+      const w = layer.weightsT;
+      const b = layer.biases;
+      const limit = inF & ~3;
+
+      if (batch === 1) {
+        matVec(layer, x, out);
+        return;
+      }
+
+      if (batch <= 4) {
+        for (let o = 0; o < outF; o++) {
+          const wOff = o * inF;
+          const bias = b[o];
+          let a0 = bias, a1 = bias, a2 = bias, a3 = bias;
+          let i = 0;
+          for (; i < limit; i += 4) {
+            const w0 = w[wOff + i];
+            const w1 = w[wOff + i + 1];
+            const w2 = w[wOff + i + 2];
+            const w3 = w[wOff + i + 3];
+            a0 += w0 * x[i] + w1 * x[i + 1] + w2 * x[i + 2] + w3 * x[i + 3];
+            if (batch > 1) a1 += w0 * x[inF + i] + w1 * x[inF + i + 1] + w2 * x[inF + i + 2] + w3 * x[inF + i + 3];
+            if (batch > 2) a2 += w0 * x[2 * inF + i] + w1 * x[2 * inF + i + 1] + w2 * x[2 * inF + i + 2] + w3 * x[2 * inF + i + 3];
+            if (batch > 3) a3 += w0 * x[3 * inF + i] + w1 * x[3 * inF + i + 1] + w2 * x[3 * inF + i + 2] + w3 * x[3 * inF + i + 3];
+          }
+          for (; i < inF; i++) {
+            const wi = w[wOff + i];
+            a0 += wi * x[i];
+            if (batch > 1) a1 += wi * x[inF + i];
+            if (batch > 2) a2 += wi * x[2 * inF + i];
+            if (batch > 3) a3 += wi * x[3 * inF + i];
+          }
+          out[o] = a0;
+          if (batch > 1) out[outF + o] = a1;
+          if (batch > 2) out[2 * outF + o] = a2;
+          if (batch > 3) out[3 * outF + o] = a3;
+        }
+        return;
+      }
+
+      // Process beams in 4-wide register-tiled chunks so accumulators stay in CPU registers
+      // and avoid repeated Float32Array load/store inside the inner loop.
+      let bStart = 0;
+      for (; bStart + 4 <= batch; bStart += 4) {
+        const x0 = bStart * inF;
+        const x1 = x0 + inF;
+        const x2 = x1 + inF;
+        const x3 = x2 + inF;
+        const y0 = bStart * outF;
+        const y1 = y0 + outF;
+        const y2 = y1 + outF;
+        const y3 = y2 + outF;
+        for (let o = 0; o < outF; o++) {
+          const wOff = o * inF;
+          const bias = b[o];
+          let a0 = bias, a1 = bias, a2 = bias, a3 = bias;
+          let i = 0;
+          for (; i < limit; i += 4) {
+            const w0 = w[wOff + i];
+            const w1 = w[wOff + i + 1];
+            const w2 = w[wOff + i + 2];
+            const w3 = w[wOff + i + 3];
+            a0 += w0 * x[x0 + i] + w1 * x[x0 + i + 1] + w2 * x[x0 + i + 2] + w3 * x[x0 + i + 3];
+            a1 += w0 * x[x1 + i] + w1 * x[x1 + i + 1] + w2 * x[x1 + i + 2] + w3 * x[x1 + i + 3];
+            a2 += w0 * x[x2 + i] + w1 * x[x2 + i + 1] + w2 * x[x2 + i + 2] + w3 * x[x2 + i + 3];
+            a3 += w0 * x[x3 + i] + w1 * x[x3 + i + 1] + w2 * x[x3 + i + 2] + w3 * x[x3 + i + 3];
+          }
+          for (; i < inF; i++) {
+            const wi = w[wOff + i];
+            a0 += wi * x[x0 + i];
+            a1 += wi * x[x1 + i];
+            a2 += wi * x[x2 + i];
+            a3 += wi * x[x3 + i];
+          }
+          out[y0 + o] = a0;
+          out[y1 + o] = a1;
+          out[y2 + o] = a2;
+          out[y3 + o] = a3;
+        }
+      }
+
+      const rem = batch - bStart;
+      if (rem > 0) {
+        const x0 = bStart * inF;
+        const x1 = x0 + inF;
+        const x2 = x1 + inF;
+        const y0 = bStart * outF;
+        const y1 = y0 + outF;
+        const y2 = y1 + outF;
+        for (let o = 0; o < outF; o++) {
+          const wOff = o * inF;
+          const bias = b[o];
+          let a0 = bias, a1 = bias, a2 = bias;
+          let i = 0;
+          for (; i < limit; i += 4) {
+            const w0 = w[wOff + i];
+            const w1 = w[wOff + i + 1];
+            const w2 = w[wOff + i + 2];
+            const w3 = w[wOff + i + 3];
+            a0 += w0 * x[x0 + i] + w1 * x[x0 + i + 1] + w2 * x[x0 + i + 2] + w3 * x[x0 + i + 3];
+            if (rem > 1) a1 += w0 * x[x1 + i] + w1 * x[x1 + i + 1] + w2 * x[x1 + i + 2] + w3 * x[x1 + i + 3];
+            if (rem > 2) a2 += w0 * x[x2 + i] + w1 * x[x2 + i + 1] + w2 * x[x2 + i + 2] + w3 * x[x2 + i + 3];
+          }
+          for (; i < inF; i++) {
+            const wi = w[wOff + i];
+            a0 += wi * x[x0 + i];
+            if (rem > 1) a1 += wi * x[x1 + i];
+            if (rem > 2) a2 += wi * x[x2 + i];
+          }
+          out[y0 + o] = a0;
+          if (rem > 1) out[y1 + o] = a1;
+          if (rem > 2) out[y2 + o] = a2;
+        }
+      }
+    }
+
+    /**
+     * Runs a batch of `B` beam tokens at position `pos` through all layers simultaneously,
+     * sharing the read-only prefix KV-cache and reading every weight matrix only ONCE per step.
+     */
+    function forwardBatchTree(m, tokenIds, pos, prefixLen, prefixK, prefixV, suffixK, suffixV, nodeIds, paths, outLogitsBatch) {
+      const B = tokenIds.length;
+      const s = m.scratch;
+      const dModel = m.cfg.d_model;
+      const dFF = m.cfg.d_ff;
+      const nHeads = m.cfg.n_heads;
+      const headDim = m.headDim;
+      const scale = m.attnScale;
+      const posOff = pos * dModel;
+
+      // Ensure reusable batch scratch buffers fit B beams
+      if (!s.bCap || s.bCap < B) {
+        s.bCap = B;
+        s.bh = new Float32Array(B * dModel);
+        s.bn = new Float32Array(B * dModel);
+        s.bq = new Float32Array(B * dModel);
+        s.bk = new Float32Array(B * dModel);
+        s.bv = new Float32Array(B * dModel);
+        s.bConcat = new Float32Array(B * dModel);
+        s.bOut = new Float32Array(B * dModel);
+        s.bFFH = new Float32Array(B * dFF);
+      }
+      const bh = s.bh;
+      const bn = s.bn;
+      const bq = s.bq;
+      const bk = s.bk;
+      const bv = s.bv;
+      const bConcat = s.bConcat;
+      const bOut = s.bOut;
+      const bFFH = s.bFFH;
+      const scores = s.scores;
+
+      for (let bi = 0; bi < B; bi++) {
+        const tokOff = tokenIds[bi] * dModel;
+        const hOff = bi * dModel;
+        for (let d = 0; d < dModel; d++) {
+          bh[hOff + d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
+        }
+      }
+
+      for (let l = 0; l < m.blocks.length; l++) {
+        const block = m.blocks[l];
+        const pk = prefixK[l];
+        const pv = prefixV[l];
+        const sk = suffixK[l];
+        const sv = suffixV[l];
+
+        for (let bi = 0; bi < B; bi++) {
+          const off = bi * dModel;
+          const x = bh.subarray(off, off + dModel);
+          rmsNormVec(block.norm1, x, bn.subarray(off, off + dModel));
+        }
+
+        matMulBatch(block.attn.qProj, bn, B, bq);
+        matMulBatch(block.attn.kProj, bn, B, bk);
+        matMulBatch(block.attn.vProj, bn, B, bv);
+
+        // Write K/V for each beam into the tree pool and run per-beam attention
+        for (let bi = 0; bi < B; bi++) {
+          const bOff = bi * dModel;
+          const nodeOff = nodeIds[bi] * dModel;
+          sk.set(bk.subarray(bOff, bOff + dModel), nodeOff);
+          sv.set(bv.subarray(bOff, bOff + dModel), nodeOff);
+
+          const path = paths[bi];
+          const suffixCount = path.length;
+          const totalLen = prefixLen + suffixCount;
+          const concatOff = bOff;
+          for (let d = 0; d < dModel; d++) bConcat[concatOff + d] = 0;
+
+          for (let hd = 0; hd < nHeads; hd++) {
+            const hOff = hd * headDim;
+            const qOff = bOff + hOff;
+            let maxS = -Infinity;
+
+            for (let j = 0; j < prefixLen; j++) {
+              const kOff = j * dModel + hOff;
+              let dot = 0;
+              for (let d = 0; d < headDim; d++) dot += bq[qOff + d] * pk[kOff + d];
+              const sc = dot * scale;
+              scores[j] = sc;
+              if (sc > maxS) maxS = sc;
+            }
+            for (let p = 0; p < suffixCount; p++) {
+              const kOff = path[p] * dModel + hOff;
+              let dot = 0;
+              for (let d = 0; d < headDim; d++) dot += bq[qOff + d] * sk[kOff + d];
+              const sc = dot * scale;
+              scores[prefixLen + p] = sc;
+              if (sc > maxS) maxS = sc;
+            }
+
+            let sumExp = 0;
+            for (let j = 0; j < totalLen; j++) {
+              const e = Math.exp(scores[j] - maxS);
+              scores[j] = e;
+              sumExp += e;
+            }
+            const invSum = sumExp > 0 ? 1.0 / sumExp : 0;
+
+            const cOff = concatOff + hOff;
+            for (let j = 0; j < prefixLen; j++) {
+              const w = scores[j] * invSum;
+              const vOff = j * dModel + hOff;
+              for (let d = 0; d < headDim; d++) bConcat[cOff + d] += w * pv[vOff + d];
+            }
+            for (let p = 0; p < suffixCount; p++) {
+              const w = scores[prefixLen + p] * invSum;
+              const vOff = path[p] * dModel + hOff;
+              for (let d = 0; d < headDim; d++) bConcat[cOff + d] += w * sv[vOff + d];
+            }
+          }
+        }
+
+        matMulBatch(block.attn.outProj, bConcat, B, bOut);
+        const totalD = B * dModel;
+        for (let i = 0; i < totalD; i++) bh[i] += bOut[i];
+
+        for (let bi = 0; bi < B; bi++) {
+          const off = bi * dModel;
+          rmsNormVec(block.norm2, bh.subarray(off, off + dModel), bn.subarray(off, off + dModel));
+        }
+
+        matMulBatch(block.ffn.fc1, bn, B, bFFH);
+        geluInPlace(bFFH, B * dFF);
+        matMulBatch(block.ffn.fc2, bFFH, B, bOut);
+        for (let i = 0; i < totalD; i++) bh[i] += bOut[i];
+      }
+
+      for (let bi = 0; bi < B; bi++) {
+        const off = bi * dModel;
+        rmsNormVec(m.finalNorm, bh.subarray(off, off + dModel), bn.subarray(off, off + dModel));
+      }
+      matMulBatch(m.lmHead, bn, B, outLogitsBatch);
     }
 
     function nextLogits(m, ids) {
       const ctx = m.cfg.context;
-      const dModel = m.cfg.d_model;
       const start = Math.max(0, ids.length - ctx);
       const seqLen = ids.length - start;
-      let h = new Float64Array(seqLen * dModel);
-
+      const kTmp = Array.from({ length: m.blocks.length }, () => new Float32Array(seqLen * m.cfg.d_model));
+      const vTmp = Array.from({ length: m.blocks.length }, () => new Float32Array(seqLen * m.cfg.d_model));
+      const out = new Float32Array(m.cfg.vocab_size);
       for (let pos = 0; pos < seqLen; pos++) {
-        const tokOff = ids[start + pos] * dModel;
-        const posOff = pos * dModel;
-        for (let d = 0; d < dModel; d++) {
-          h[posOff + d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
-        }
+        forwardOneTokenFlat(m, ids[start + pos], pos, kTmp, vTmp, pos === seqLen - 1, out);
       }
-
-      for (const block of m.blocks) {
-        const n1 = rmsNormForward(block.norm1, h, seqLen);
-        const a = attentionForward(m, block.attn, n1, seqLen);
-        const h1 = new Float64Array(h.length);
-        for (let i = 0; i < h.length; i++) {
-          h1[i] = h[i] + a[i];
-        }
-
-        const n2 = rmsNormForward(block.norm2, h1, seqLen);
-        const f = ffnForward(block.ffn, n2, seqLen);
-        const out = new Float64Array(h.length);
-        for (let i = 0; i < h.length; i++) {
-          out[i] = h1[i] + f[i];
-        }
-        h = out;
-      }
-
-      const normOut = rmsNormForward(m.finalNorm, h, seqLen);
-      const last = normOut.subarray((seqLen - 1) * dModel, seqLen * dModel);
-      return linearForward(m.lmHead, last, 1);
+      return out;
     }
 
-    function softmax(logits, temperature = 1.0) {
+    function softmaxInto(logits, temperature, outProbs) {
       const t = Math.max(1e-6, temperature);
+      const invT = 1.0 / t;
       let maxL = -Infinity;
       for (let i = 0; i < logits.length; i++) {
         if (logits[i] > maxL) maxL = logits[i];
       }
-      const probs = new Float64Array(logits.length);
-      let sum = 0.0;
+      let sum = 0;
       for (let i = 0; i < logits.length; i++) {
-        const e = Math.exp((logits[i] - maxL) / t);
-        probs[i] = e;
+        const e = Math.exp((logits[i] - maxL) * invT);
+        outProbs[i] = e;
         sum += e;
       }
-      const inv = sum > 0 ? 1.0 / sum : 0.0;
-      for (let i = 0; i < probs.length; i++) {
-        probs[i] *= inv;
+      const inv = sum > 0 ? 1.0 / sum : 0;
+      for (let i = 0; i < logits.length; i++) {
+        outProbs[i] *= inv;
       }
+    }
+
+    function softmax(logits, temperature = 1.0) {
+      const probs = new Float32Array(logits.length);
+      softmaxInto(logits, temperature, probs);
       return probs;
+    }
+
+    function topKIndices(probs, k) {
+      const out = [];
+      for (let i = 0; i < probs.length; i++) {
+        const p = probs[i];
+        if (out.length < k || p > out[out.length - 1].prob) {
+          let insertAt = out.length;
+          while (insertAt > 0 && p > out[insertAt - 1].prob) {
+            insertAt--;
+          }
+          out.splice(insertAt, 0, { id: i, prob: p });
+          if (out.length > k) out.pop();
+        }
+      }
+      return out;
     }
 
     function sampleTopP(probs, topP) {
@@ -783,74 +1293,155 @@
     }
 
     /**
-     * Beam-searches character completions until hitting a word boundary.
-     * If the user is at a word boundary (trailing space), completes the next word.
+     * KV-cached beam search for word completions:
+     * - Reuses the incrementally cached prompt KV state across keystrokes.
+     * - Shares the read-only prefix KV across all beams using a zero-copy suffix tree pool.
+     * - Falls back cleanly to sliding-window recompute only if a beam exceeds `cfg.context`.
      */
     function suggestWords(m, text, numSuggestions, maxWordChars, temperature) {
-      const baseIds = encodeText(m, text);
-      if (baseIds.length === 0) {
-        baseIds.push(m.fallbackId);
+      const rawIds = encodeText(m, text);
+      if (rawIds.length === 0) {
+        rawIds.push(m.fallbackId);
       }
 
-      const firstLogits = nextLogits(m, baseIds);
+      const ctx = m.cfg.context;
+      const dModel = m.cfg.d_model;
+      const nLayers = m.blocks.length;
+
+      // Reserve `maxWordChars` slots inside the context window so EVERY beam expansion
+      // stays 100% KV-cached and batched even when the user has typed >64 chars.
+      const prefixBudget = Math.max(1, ctx - maxWordChars);
+      const { ids: baseIds, logits: firstLogits } = syncPromptCache(m, rawIds, prefixBudget);
+      const prefixLen = baseIds.length;
       const firstProbs = softmax(firstLogits, temperature);
 
-      const beamWidth = Math.max(numSuggestions * 2, 6);
-      const branchFactor = 4;
+      const beamWidth = Math.min(Math.max(numSuggestions, 4), 7);
+      const topNext = topKIndices(firstProbs, Math.max(beamWidth, 6));
 
-      const topNext = [];
-      for (let i = 0; i < firstProbs.length; i++) {
-        topNext.push({ id: i, prob: firstProbs[i] });
-      }
-      topNext.sort((a, b) => b.prob - a.prob);
+      // Allocate suffix tree pool for up to beamWidth * maxWordChars beam expansions.
+      const maxNodes = Math.max(1, beamWidth * maxWordChars);
+      const suffixK = Array.from({ length: nLayers }, () => new Float32Array(maxNodes * dModel));
+      const suffixV = Array.from({ length: nLayers }, () => new Float32Array(maxNodes * dModel));
+      let nextNodeId = 0;
 
+      // Each beam stores its generated token IDs, suffix tree path, and cached next-token logits.
       let beams = topNext.slice(0, beamWidth).map((item) => {
         const ch = m.vocab[item.id] ?? " ";
         return {
-          ids: baseIds.concat([item.id]),
+          tokenId: item.id,
+          genIds: [item.id],
+          path: [],
           text: ch,
           logProb: Math.log(Math.max(item.prob, 1e-12)),
-          done: false,
+          useTree: prefixLen < ctx,
         };
       });
 
       const finished = [];
+      const tmpLogits = m.scratch.logits;
+      const tmpProbs = m.scratch.probs;
+      const vocabSize = m.cfg.vocab_size;
+      const batchLogits = new Float32Array(beamWidth * vocabSize);
 
       for (let step = 1; step < maxWordChars; step++) {
-        const active = beams.filter((b) => !b.done);
-        if (active.length === 0) break;
+        if (beams.length === 0) break;
 
         const nextBeams = [];
-        for (const beam of active) {
+        const activeBeams = [];
+        for (const beam of beams) {
           const lastChar = beam.text[beam.text.length - 1];
-          // Stop after completing a full word (skip leading break char if step === 1).
           if (step > 1 && WORD_BREAKS.has(lastChar) && beam.text.trim().length > 0) {
             finished.push({ text: beam.text, logProb: beam.logProb });
-            continue;
+          } else {
+            activeBeams.push(beam);
+          }
+        }
+        if (activeBeams.length === 0) break;
+        if (finished.length >= numSuggestions * 2 && step >= 4) break;
+
+        const branchFactor = step === 1 ? 3 : 2;
+        const stepPos = prefixLen + step - 1;
+        const canBatch =
+          stepPos < ctx &&
+          nextNodeId + activeBeams.length <= maxNodes &&
+          activeBeams.every((b) => b.useTree);
+
+        if (canBatch) {
+          const B = activeBeams.length;
+          const tokIds = new Array(B);
+          const nodeIds = new Array(B);
+          const paths = new Array(B);
+          for (let bi = 0; bi < B; bi++) {
+            const nodeIdx = nextNodeId++;
+            tokIds[bi] = activeBeams[bi].tokenId;
+            nodeIds[bi] = nodeIdx;
+            paths[bi] = activeBeams[bi].path.concat([nodeIdx]);
           }
 
-          const logits = nextLogits(m, beam.ids);
-          const probs = softmax(logits, temperature);
-          const ranked = [];
-          for (let i = 0; i < probs.length; i++) {
-            ranked.push({ id: i, prob: probs[i] });
-          }
-          ranked.sort((a, b) => b.prob - a.prob);
+          forwardBatchTree(
+            m,
+            tokIds,
+            stepPos,
+            prefixLen,
+            m.scratch.promptK,
+            m.scratch.promptV,
+            suffixK,
+            suffixV,
+            nodeIds,
+            paths,
+            batchLogits
+          );
 
-          for (let k = 0; k < Math.min(branchFactor, ranked.length); k++) {
-            const pick = ranked[k];
-            const ch = m.vocab[pick.id] ?? " ";
-            const newText = beam.text + ch;
-            const newLogProb = beam.logProb + Math.log(Math.max(pick.prob, 1e-12));
-            if (WORD_BREAKS.has(ch) && newText.trim().length > 0) {
-              finished.push({ text: newText, logProb: newLogProb });
-            } else {
-              nextBeams.push({
-                ids: beam.ids.concat([pick.id]),
-                text: newText,
-                logProb: newLogProb,
-                done: false,
-              });
+          for (let bi = 0; bi < B; bi++) {
+            const beam = activeBeams[bi];
+            const childPath = paths[bi];
+            const rowLogits = batchLogits.subarray(bi * vocabSize, (bi + 1) * vocabSize);
+            softmaxInto(rowLogits, temperature, tmpProbs);
+            const ranked = topKIndices(tmpProbs, branchFactor);
+
+            for (let k = 0; k < ranked.length; k++) {
+              const pick = ranked[k];
+              const ch = m.vocab[pick.id] ?? " ";
+              const newText = beam.text + ch;
+              const newLogProb = beam.logProb + Math.log(Math.max(pick.prob, 1e-12));
+              if (WORD_BREAKS.has(ch) && newText.trim().length > 0) {
+                finished.push({ text: newText, logProb: newLogProb });
+              } else {
+                nextBeams.push({
+                  tokenId: pick.id,
+                  genIds: beam.genIds.concat([pick.id]),
+                  path: childPath,
+                  text: newText,
+                  logProb: newLogProb,
+                  useTree: true,
+                });
+              }
+            }
+          }
+        } else {
+          // Sliding-window fallback when total prompt + completion hits cfg.context
+          for (const beam of activeBeams) {
+            const stepLogits = nextLogits(m, baseIds.concat(beam.genIds));
+            softmaxInto(stepLogits, temperature, tmpProbs);
+            const ranked = topKIndices(tmpProbs, branchFactor);
+
+            for (let k = 0; k < ranked.length; k++) {
+              const pick = ranked[k];
+              const ch = m.vocab[pick.id] ?? " ";
+              const newText = beam.text + ch;
+              const newLogProb = beam.logProb + Math.log(Math.max(pick.prob, 1e-12));
+              if (WORD_BREAKS.has(ch) && newText.trim().length > 0) {
+                finished.push({ text: newText, logProb: newLogProb });
+              } else {
+                nextBeams.push({
+                  tokenId: pick.id,
+                  genIds: beam.genIds.concat([pick.id]),
+                  path: [],
+                  text: newText,
+                  logProb: newLogProb,
+                  useTree: false,
+                });
+              }
             }
           }
         }
@@ -880,7 +1471,6 @@
       const sorted = Array.from(dedup.values()).sort((a, b) => b.score - a.score);
       const top = sorted.slice(0, numSuggestions);
 
-      // Convert scores to relative display weights.
       let maxScore = -Infinity;
       for (const s of top) if (s.score > maxScore) maxScore = s.score;
       let sumW = 0;
@@ -895,6 +1485,175 @@
       return { suggestions: top, topChars: topNext.slice(0, 6) };
     }
 
+    function generateText(m, baseText, maxChars, temperature, topP, stopAtSentence) {
+      let ids = encodeText(m, baseText);
+      if (ids.length === 0) ids = [m.fallbackId];
+
+      const ctx = m.cfg.context;
+      const start = Math.max(0, ids.length - ctx);
+      const winIds = ids.slice(start);
+      const kBufs = Array.from({ length: m.blocks.length }, () => new Float32Array(ctx * m.cfg.d_model));
+      const vBufs = Array.from({ length: m.blocks.length }, () => new Float32Array(ctx * m.cfg.d_model));
+      const logits = m.scratch.logits;
+      const probs = m.scratch.probs;
+
+      for (let pos = 0; pos < winIds.length; pos++) {
+        forwardOneTokenFlat(m, winIds[pos], pos, kBufs, vBufs, pos === winIds.length - 1, logits);
+      }
+
+      let appended = "";
+      for (let i = 0; i < maxChars; i++) {
+        softmaxInto(logits, temperature, probs);
+        const pick = sampleTopP(probs, topP);
+        const ch = m.vocab[pick] ?? "";
+        appended += ch;
+        winIds.push(pick);
+        if (stopAtSentence && (ch === "." || ch === "?" || ch === "!" || ch === "\n")) {
+          break;
+        }
+        if (i + 1 < maxChars) {
+          if (winIds.length <= ctx) {
+            forwardOneTokenFlat(m, pick, winIds.length - 1, kBufs, vBufs, true, logits);
+          } else {
+            winIds.shift();
+            for (let pos = 0; pos < winIds.length; pos++) {
+              forwardOneTokenFlat(m, winIds[pos], pos, kBufs, vBufs, pos === winIds.length - 1, logits);
+            }
+          }
+        }
+      }
+      return appended;
+    }
+
+    return { loadModelFromJson, suggestWords, generateText };
+    }
+
+    const fallbackEngine = createGptEngine(WORD_BREAKS_LIST);
+
+    function startWorker() {
+      if (worker) {
+        try { worker.terminate(); } catch {}
+        worker = null;
+      }
+      workerBusy = false;
+      pendingJob = null;
+      if (typeof Worker !== "function" || typeof Blob !== "function" || typeof URL !== "function") {
+        return null;
+      }
+      try {
+        const src = `
+          const engine = (${createGptEngine.toString()})(${JSON.stringify(WORD_BREAKS_LIST)});
+          let model = null;
+          self.onmessage = function(e) {
+            const msg = e.data;
+            try {
+              if (msg.type === "load") {
+                const json = JSON.parse(msg.text);
+                model = engine.loadModelFromJson(json);
+                self.postMessage({
+                  type: "loaded",
+                  meta: {
+                    n_layers: model.cfg.n_layers,
+                    d_model: model.cfg.d_model,
+                    n_heads: model.cfg.n_heads,
+                    d_ff: model.cfg.d_ff,
+                    context: model.cfg.context,
+                    vocabLen: model.vocab.length,
+                    paramCount: model.paramCount,
+                    vocab: model.vocab,
+                  },
+                });
+              } else if (msg.type === "suggest") {
+                if (!model) return;
+                const t0 = performance.now();
+                const res = engine.suggestWords(model, msg.text, msg.numSuggestions, msg.maxWordChars, msg.temperature);
+                const elapsed = performance.now() - t0;
+                self.postMessage({ type: "suggest_result", reqId: msg.reqId, res, elapsed });
+              } else if (msg.type === "generate") {
+                if (!model) return;
+                const t0 = performance.now();
+                const appended = engine.generateText(model, msg.baseText, msg.maxChars, msg.temperature, msg.topP, msg.stopAtSentence);
+                const elapsed = performance.now() - t0;
+                self.postMessage({ type: "generate_result", reqId: msg.reqId, baseText: msg.baseText, hadValue: msg.hadValue, appended, elapsed });
+              }
+            } catch (err) {
+              self.postMessage({ type: "error", message: err && err.message ? err.message : String(err) });
+            }
+          };
+        `;
+        const blob = new Blob([src], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        URL.revokeObjectURL(url);
+        w.onmessage = handleWorkerMessage;
+        w.onerror = () => {
+          worker = null;
+          workerBusy = false;
+        };
+        worker = w;
+        return w;
+      } catch {
+        return null;
+      }
+    }
+
+    function dispatchNextWorkerJob() {
+      if (!worker || workerBusy || !pendingJob) return;
+      const job = pendingJob;
+      pendingJob = null;
+      workerBusy = true;
+      worker.postMessage(job);
+    }
+
+    function handleWorkerMessage(e) {
+      const msg = e.data;
+      if (msg.type === "loaded") {
+        workerBusy = false;
+        modelMeta = msg.meta;
+        modelVocab = msg.meta.vocab;
+        model = true;
+        statusEl.className = "status ok";
+        statusEl.textContent = `Loaded ${fileInput.dataset.lastName || "weights"} successfully (Web Worker active).`;
+        renderMeta(msg.meta);
+        textInput.disabled = false;
+        textInput.placeholder = 'Start typing (e.g. "the ") and press Tab to autocomplete...';
+        sentenceBtn.disabled = false;
+        generateBtn.disabled = false;
+        clearBtn.disabled = false;
+        textInput.focus();
+        updateAutocomplete();
+        return;
+      }
+      if (msg.type === "suggest_result") {
+        workerBusy = false;
+        if (msg.reqId === reqSeq) {
+          currentSuggestions = msg.res.suggestions;
+          renderMirror();
+          renderSuggestions(msg.res.topChars);
+          timingEl.textContent = `${msg.elapsed.toFixed(1)} ms`;
+        }
+        dispatchNextWorkerJob();
+        return;
+      }
+      if (msg.type === "generate_result") {
+        workerBusy = false;
+        if (!msg.hadValue && !textInput.value) textInput.value = msg.baseText;
+        textInput.value += msg.appended;
+        lastTypedValue = textInput.value;
+        textInput.focus();
+        timingEl.textContent = `gen ${msg.elapsed.toFixed(1)} ms`;
+        updateAutocomplete();
+        dispatchNextWorkerJob();
+        return;
+      }
+      if (msg.type === "error") {
+        workerBusy = false;
+        statusEl.className = "status error";
+        statusEl.textContent = `Error: ${msg.message}`;
+        dispatchNextWorkerJob();
+      }
+    }
+
     function escapeHtml(s) {
       return s
         .replace(/&/g, "&amp;")
@@ -905,6 +1664,12 @@
     function renderMirror() {
       const value = textInput.value;
       const ghost = currentSuggestions.length > 0 ? currentSuggestions[0].display : "";
+      if (value === lastMirrorValue && ghost === lastMirrorGhost) {
+        mirrorEl.scrollTop = textInput.scrollTop;
+        return;
+      }
+      lastMirrorValue = value;
+      lastMirrorGhost = ghost;
       mirrorEl.innerHTML = escapeHtml(value) + (ghost ? `<span class="ghost">${escapeHtml(ghost)}</span>` : "");
       mirrorEl.scrollTop = textInput.scrollTop;
     }
@@ -938,7 +1703,7 @@
         return;
       }
       for (const item of topChars) {
-        const ch = model.vocab[item.id] ?? "?";
+        const ch = (modelVocab && modelVocab[item.id]) ?? "?";
         const pct = item.prob * 100;
         const row = document.createElement("div");
         row.className = "prob-row";
@@ -957,6 +1722,9 @@
       textInput.value += toInsert.endsWith(" ") || WORD_BREAKS.has(toInsert[toInsert.length - 1])
         ? toInsert
         : toInsert + " ";
+      lastTypedValue = textInput.value;
+      currentSuggestions = [];
+      renderMirror();
       textInput.focus();
       updateAutocomplete();
     }
@@ -965,6 +1733,8 @@
       if (!model) return;
       const value = textInput.value;
       if (!value) {
+        reqSeq++;
+        pendingJob = null;
         currentSuggestions = [];
         renderMirror();
         renderSuggestions([]);
@@ -972,58 +1742,82 @@
         return;
       }
 
-      const t0 = performance.now();
       const temperature = parseFloat(tempRange.value);
       const numSuggestions = parseInt(beamRange.value, 10);
       const maxWordChars = parseInt(maxWordRange.value, 10);
-      const result = suggestWords(model, value, numSuggestions, maxWordChars, temperature);
+      const reqId = ++reqSeq;
+
+      if (worker) {
+        pendingJob = { type: "suggest", reqId, text: value, numSuggestions, maxWordChars, temperature };
+        dispatchNextWorkerJob();
+        return;
+      }
+
+      const t0 = performance.now();
+      const result = fallbackEngine.suggestWords(model, value, numSuggestions, maxWordChars, temperature);
       const elapsed = performance.now() - t0;
 
       currentSuggestions = result.suggestions;
       renderMirror();
       renderSuggestions(result.topChars);
-      timingEl.textContent = `${elapsed.toFixed(0)} ms`;
+      timingEl.textContent = `${elapsed.toFixed(1)} ms`;
     }
 
     function scheduleUpdate() {
+      const value = textInput.value;
+      // Optimistically trim inline ghost if the newly typed suffix matches it
+      if (value.startsWith(lastTypedValue) && value.length > lastTypedValue.length && currentSuggestions.length > 0) {
+        const added = value.slice(lastTypedValue.length);
+        const top = currentSuggestions[0];
+        if (top.display.toLowerCase().startsWith(added.toLowerCase())) {
+          currentSuggestions = [
+            { text: top.text.slice(added.length), display: top.display.slice(added.length), pct: top.pct },
+            ...currentSuggestions.slice(1),
+          ];
+        } else {
+          currentSuggestions = [];
+        }
+      }
+      lastTypedValue = value;
       clearTimeout(debounceTimer);
       renderMirror();
-      debounceTimer = setTimeout(updateAutocomplete, 60);
+      debounceTimer = setTimeout(updateAutocomplete, worker ? 35 : 80);
     }
 
     function handleGenerate(maxChars, stopAtSentence) {
       if (!model) return;
       const temperature = parseFloat(tempRange.value);
       const topP = parseFloat(topPRange.value);
-      let ids = encodeText(model, textInput.value || "the ");
-      if (ids.length === 0) ids = [model.fallbackId];
-      let appended = "";
-      for (let i = 0; i < maxChars; i++) {
-        const logits = nextLogits(model, ids);
-        const probs = softmax(logits, temperature);
-        const pick = sampleTopP(probs, topP);
-        ids.push(pick);
-        const ch = model.vocab[pick] ?? "";
-        appended += ch;
-        if (stopAtSentence && (ch === "." || ch === "?" || ch === "!" || ch === "\n")) {
-          break;
-        }
+      const hadValue = textInput.value.length > 0;
+      const baseText = hadValue ? textInput.value : "the ";
+
+      if (worker) {
+        timingEl.textContent = "generating...";
+        pendingJob = { type: "generate", reqId: ++reqSeq, baseText, hadValue, maxChars, temperature, topP, stopAtSentence };
+        dispatchNextWorkerJob();
+        return;
       }
-      if (!textInput.value) textInput.value = "the ";
+
+      const t0 = performance.now();
+      const appended = fallbackEngine.generateText(model, baseText, maxChars, temperature, topP, stopAtSentence);
+      if (!hadValue) textInput.value = baseText;
       textInput.value += appended;
+      lastTypedValue = textInput.value;
       textInput.focus();
+      const genMs = performance.now() - t0;
       updateAutocomplete();
+      timingEl.textContent = `gen ${genMs.toFixed(1)} ms`;
     }
 
-    function renderMeta(m) {
+    function renderMeta(meta) {
       const items = [
-        ["Layers", m.cfg.n_layers],
-        ["d_model", m.cfg.d_model],
-        ["Heads", m.cfg.n_heads],
-        ["d_ff", m.cfg.d_ff],
-        ["Context", m.cfg.context],
-        ["Vocab", m.vocab.length],
-        ["Params", m.paramCount.toLocaleString()],
+        ["Layers", meta.n_layers],
+        ["d_model", meta.d_model],
+        ["Heads", meta.n_heads],
+        ["d_ff", meta.d_ff],
+        ["Context", meta.context],
+        ["Vocab", meta.vocabLen],
+        ["Params", meta.paramCount.toLocaleString()],
       ];
       metaGrid.innerHTML = items
         .map(
@@ -1038,13 +1832,32 @@
       try {
         statusEl.className = "status";
         statusEl.textContent = `Loading ${file.name}...`;
+        fileInput.dataset.lastName = file.name;
         const text = await file.text();
+
+        const w = startWorker();
+        if (w) {
+          workerBusy = true;
+          w.postMessage({ type: "load", text });
+          return;
+        }
+
         const json = JSON.parse(text);
-        model = loadModelFromJson(json);
+        model = fallbackEngine.loadModelFromJson(json);
+        modelVocab = model.vocab;
+        modelMeta = {
+          n_layers: model.cfg.n_layers,
+          d_model: model.cfg.d_model,
+          n_heads: model.cfg.n_heads,
+          d_ff: model.cfg.d_ff,
+          context: model.cfg.context,
+          vocabLen: model.vocab.length,
+          paramCount: model.paramCount,
+        };
 
         statusEl.className = "status ok";
         statusEl.textContent = `Loaded ${file.name} successfully.`;
-        renderMeta(model);
+        renderMeta(modelMeta);
 
         textInput.disabled = false;
         textInput.placeholder = 'Start typing (e.g. "the ") and press Tab to autocomplete...';
@@ -1055,6 +1868,8 @@
         updateAutocomplete();
       } catch (err) {
         model = null;
+        modelMeta = null;
+        modelVocab = null;
         metaGrid.hidden = true;
         textInput.disabled = true;
         acceptBtn.disabled = true;

@@ -151,7 +151,109 @@
       };
     }
 
+    function gptLinearToDenseLayer(linear, layerIndex, displayName) {
+      if (!linear || !Array.isArray(linear.weights) || !Array.isArray(linear.biases)) {
+        throw new Error(`GPT layer "${displayName}" is missing weights or biases.`);
+      }
+      const inF = linear.in_features;
+      const outF = linear.out_features;
+      if (!Number.isInteger(inF) || !Number.isInteger(outF) || inF <= 0 || outF <= 0) {
+        throw new Error(`GPT layer "${displayName}" has invalid dimensions.`);
+      }
+      const srcW = linear.weights;
+      const srcB = linear.biases;
+      const neurons = new Array(outF);
+      for (let o = 0; o < outF; o++) {
+        const w = new Float32Array(inF);
+        for (let i = 0; i < inF; i++) {
+          w[i] = srcW[i * outF + o];
+        }
+        neurons[o] = {
+          weights: w,
+          bias: typeof srcB[o] === 'number' ? srcB[o] : 0,
+        };
+      }
+      return {
+        kind: 'dense',
+        layerIndex,
+        displayName,
+        neurons,
+      };
+    }
+
+    function gptMatrixToDenseLayer(flat, rows, cols, layerIndex, displayName) {
+      const neurons = new Array(rows);
+      for (let r = 0; r < rows; r++) {
+        const w = new Float32Array(cols);
+        const off = r * cols;
+        for (let c = 0; c < cols; c++) {
+          w[c] = flat[off + c];
+        }
+        neurons[r] = { weights: w, bias: 0 };
+      }
+      return {
+        kind: 'dense',
+        layerIndex,
+        displayName,
+        neurons,
+      };
+    }
+
+    function gptNormToDenseLayer(norm, layerIndex, displayName) {
+      const scale = Array.isArray(norm?.scale) ? norm.scale : [];
+      return {
+        kind: 'dense',
+        layerIndex,
+        displayName,
+        neurons: [{ weights: Float32Array.from(scale), bias: 0 }],
+      };
+    }
+
+    function normalizeGptModel(raw) {
+      const cfg = raw.config;
+      if (!cfg || !Number.isInteger(cfg.d_model) || !Number.isInteger(cfg.vocab_size) || !Number.isInteger(cfg.context)) {
+        throw new Error('GPT config is missing valid d_model, vocab_size, or context.');
+      }
+      const layers = [];
+      let idx = 0;
+      if (Array.isArray(raw.token_embedding) && raw.token_embedding.length === cfg.vocab_size * cfg.d_model) {
+        layers.push(gptMatrixToDenseLayer(raw.token_embedding, cfg.vocab_size, cfg.d_model, idx++, 'Token Emb'));
+      }
+      if (Array.isArray(raw.pos_embedding) && raw.pos_embedding.length === cfg.context * cfg.d_model) {
+        layers.push(gptMatrixToDenseLayer(raw.pos_embedding, cfg.context, cfg.d_model, idx++, 'Pos Emb'));
+      }
+      const blocks = [...raw.blocks].sort((a, b) => (a.layer_index ?? 0) - (b.layer_index ?? 0));
+      for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+        const b = blocks[bIdx];
+        const tag = `B${bIdx}`;
+        if (b.norm1) layers.push(gptNormToDenseLayer(b.norm1, idx++, `${tag} Norm1`));
+        if (b.attn?.q_proj) layers.push(gptLinearToDenseLayer(b.attn.q_proj, idx++, `${tag} Q Proj`));
+        if (b.attn?.k_proj) layers.push(gptLinearToDenseLayer(b.attn.k_proj, idx++, `${tag} K Proj`));
+        if (b.attn?.v_proj) layers.push(gptLinearToDenseLayer(b.attn.v_proj, idx++, `${tag} V Proj`));
+        if (b.attn?.out_proj) layers.push(gptLinearToDenseLayer(b.attn.out_proj, idx++, `${tag} Out Proj`));
+        if (b.norm2) layers.push(gptNormToDenseLayer(b.norm2, idx++, `${tag} Norm2`));
+        if (b.ffn?.fc1) layers.push(gptLinearToDenseLayer(b.ffn.fc1, idx++, `${tag} FFN FC1`));
+        if (b.ffn?.fc2) layers.push(gptLinearToDenseLayer(b.ffn.fc2, idx++, `${tag} FFN FC2`));
+      }
+      if (raw.final_norm) layers.push(gptNormToDenseLayer(raw.final_norm, idx++, 'Final Norm'));
+      if (raw.lm_head) layers.push(gptLinearToDenseLayer(raw.lm_head, idx++, 'LM Head'));
+      if (layers.length === 0) {
+        throw new Error('GPT weights JSON contained no valid layers.');
+      }
+      return layers;
+    }
+
     function normalizeParsedModel(raw) {
+      if (
+        raw &&
+        !Array.isArray(raw) &&
+        typeof raw === 'object' &&
+        raw.config &&
+        Array.isArray(raw.blocks) &&
+        raw.lm_head
+      ) {
+        return normalizeGptModel(raw);
+      }
       if (raw && !Array.isArray(raw) && typeof raw === 'object' && Array.isArray(raw.layers)) {
         if (raw.layers.length === 0) {
           throw new Error('"layers" must be a non-empty JSON array.');
@@ -1120,6 +1222,7 @@
           const bucketCount = Math.min(inputDim, 20);
           const bucketSize = Math.ceil(inputDim / Math.max(1, bucketCount));
 
+          const MAX_VISIBLE_NODES = 28;
           const columns = [
             {
               title: isFirstConv ? `Input Ch (${inputDim})` : `Inputs (${inputDim})`,
@@ -1136,40 +1239,74 @@
                 };
               }),
             },
-            ...model.map((layer, lIdx) => ({
-              kind: layer.kind,
-              title: `${layer.displayName} (${layer.neurons.length})`,
-              nodes: layer.neurons.map((neuron, nIdx) => {
-                const l2 = Math.sqrt(neuron.weights.reduce((acc, w) => acc + w * w, 0));
-                const shortPrefix = layer.kind === 'conv' ? `C${layer.layerIndex}·F${nIdx}` : `L${layer.layerIndex}·N${nIdx}`;
-                return {
-                  type: 'neuron',
-                  layerIdx: lIdx,
-                  nodeIdx: nIdx,
-                  neuron,
-                  l2,
-                  label: shortPrefix,
-                };
-              }),
-            })),
+            ...model.map((layer, lIdx) => {
+              const total = layer.neurons.length;
+              const indices = [];
+              if (total <= MAX_VISIBLE_NODES) {
+                for (let i = 0; i < total; i++) indices.push(i);
+              } else {
+                // Keep evenly spaced representative neurons and always include the selected neuron
+                const step = (total - 1) / (MAX_VISIBLE_NODES - 1);
+                const seen = new Set();
+                for (let i = 0; i < MAX_VISIBLE_NODES; i++) {
+                  const idx = Math.round(i * step);
+                  if (!seen.has(idx)) {
+                    seen.add(idx);
+                    indices.push(idx);
+                  }
+                }
+                if (lIdx === selectedLayer && selectedNeuron >= 0 && selectedNeuron < total && !seen.has(selectedNeuron)) {
+                  indices[indices.length - 1] = selectedNeuron;
+                  indices.sort((a, b) => a - b);
+                }
+              }
+              return {
+                kind: layer.kind,
+                title: indices.length < total
+                  ? `${layer.displayName} (${indices.length}/${total})`
+                  : `${layer.displayName} (${total})`,
+                nodes: indices.map((nIdx) => {
+                  const neuron = layer.neurons[nIdx];
+                  const l2 = Math.sqrt(neuron.weights.reduce((acc, w) => acc + w * w, 0));
+                  const shortPrefix = layer.kind === 'conv' ? `C${layer.layerIndex}·F${nIdx}` : `L${layer.layerIndex}·N${nIdx}`;
+                  return {
+                    type: 'neuron',
+                    layerIdx: lIdx,
+                    nodeIdx: nIdx,
+                    neuron,
+                    l2,
+                    label: shortPrefix,
+                  };
+                }),
+              };
+            }),
           ];
 
           const padLeft = Math.max(96, wrapW * 0.12);
           const padRight = Math.max(140, wrapW * 0.14);
           const padTop = 38;
           const padBottom = 34;
-          const minColStep = 200;
-          const minRowStep = 26;
+          const minColStep = columns.length > 12 ? 150 : 200;
+          const minRowStep = 24;
           const maxNodes = Math.max(1, ...columns.map((c) => c.nodes.length));
           const minW = padLeft + padRight + Math.max(0, columns.length - 1) * minColStep;
           const minH = padTop + padBottom + Math.max(0, maxNodes - 1) * minRowStep;
           const W = Math.max(wrapW, minW);
           const H = Math.max(240, wrapH, minH);
 
+          // Clamp backing canvas size under GPU texture limits (large canvases render solid white)
+          const MAX_CANVAS_DIM = 8192;
+          const MAX_CANVAS_AREA = 16777216;
           const scaledW = Math.max(1, Math.round(W * zoom));
           const scaledH = Math.max(1, Math.round(H * zoom));
-          const nextW = Math.max(1, Math.floor(scaledW * dpr));
-          const nextH = Math.max(1, Math.floor(scaledH * dpr));
+          let effectiveDpr = dpr;
+          if (scaledW * effectiveDpr > MAX_CANVAS_DIM) effectiveDpr = MAX_CANVAS_DIM / scaledW;
+          if (scaledH * effectiveDpr > MAX_CANVAS_DIM) effectiveDpr = MAX_CANVAS_DIM / scaledH;
+          if (scaledW * effectiveDpr * scaledH * effectiveDpr > MAX_CANVAS_AREA) {
+            effectiveDpr = Math.min(effectiveDpr, Math.sqrt(MAX_CANVAS_AREA / (scaledW * scaledH)));
+          }
+          const nextW = Math.max(1, Math.floor(scaledW * effectiveDpr));
+          const nextH = Math.max(1, Math.floor(scaledH * effectiveDpr));
           if (canvas.width !== nextW || canvas.height !== nextH) {
             canvas.width = nextW;
             canvas.height = nextH;
@@ -1204,6 +1341,8 @@
           });
           nodesRef.current = allNodes;
 
+          // Cap background edges per column pair on very deep models to keep animation at 60fps
+          const maxBgEdgesPerCol = columns.length > 12 ? 90 : Infinity;
           const edges = [];
           for (let c = 1; c < columns.length; c++) {
             const prevCol = columns[c - 1].nodes;
@@ -1212,6 +1351,7 @@
             const srcIsConv = c > 1 && model[c - 2]?.kind === 'conv';
             const dstIsConv = dstLayer?.kind === 'conv';
             const kernelArea = dstIsConv ? dstLayer.kernelSize * dstLayer.kernelSize : 0;
+            const colBgEdges = [];
 
             for (const dst of currCol) {
               const weights = dst.neuron.weights;
@@ -1252,7 +1392,7 @@
 
                 if (!isTargetSelected && !isSourceSelected && absW < threshold) continue;
 
-                edges.push({
+                const edge = {
                   src,
                   dst,
                   w,
@@ -1260,12 +1400,23 @@
                   cp: (dst.x - src.x) * 0.42,
                   isTargetSelected,
                   isSourceSelected,
-                });
+                };
+                if (isTargetSelected || isSourceSelected) {
+                  edges.push(edge);
+                } else {
+                  colBgEdges.push(edge);
+                }
               }
+            }
+            if (colBgEdges.length > maxBgEdgesPerCol) {
+              colBgEdges.sort((a, b) => b.absW - a.absW);
+              for (let i = 0; i < maxBgEdgesPerCol; i++) edges.push(colBgEdges[i]);
+            } else {
+              for (let i = 0; i < colBgEdges.length; i++) edges.push(colBgEdges[i]);
             }
           }
 
-          layout = { W, H, dpr, colHeaders, allNodes, edges };
+          layout = { W, H, dpr: effectiveDpr, colHeaders, allNodes, edges };
         };
 
         const drawFrame = (nowMs) => {
@@ -1652,6 +1803,23 @@
         setLoadStatus(`Streaming ${file.name}... 0% (0.0 / ${totalMB} MB)`);
 
         try {
+          // Fast path for GPT exports (`out/gpt_weights.json`), which use `{ config, blocks, lm_head }`
+          // rather than `conv_layers`/`dense_layers`.
+          const headText = await file.slice(0, 65536).text();
+          if (
+            headText.includes('"token_embedding"') ||
+            (headText.includes('"n_heads"') && headText.includes('"d_model"') && !headText.includes('"conv_layers"'))
+          ) {
+            setLoadStatus(`Parsing GPT model ${file.name} (${totalMB} MB)...`);
+            setLoadProgress(50);
+            const content = await file.text();
+            if (gen !== loadGenRef.current) return;
+            const parsed = normalizeParsedModel(JSON.parse(content));
+            setJsonText('');
+            applyParsedModel(parsed);
+            return;
+          }
+
           const parsed = await parseWeightsFileStreaming(file, {
             shouldAbort: () => gen !== loadGenRef.current,
             onProgress: ({ loadedBytes, totalBytes, convLayers, denseLayers, paramsRead }) => {
@@ -1675,11 +1843,12 @@
           applyParsedModel(parsed);
         } catch (err) {
           if (gen !== loadGenRef.current || err?.name === 'AbortError') return;
-          if (file.size <= 10 * 1024 * 1024) {
+          if (file.size <= 100 * 1024 * 1024) {
             try {
               const content = await file.text();
               if (gen !== loadGenRef.current) return;
-              setJsonText(content);
+              if (file.size <= 2 * 1024 * 1024) setJsonText(content);
+              else setJsonText('');
               applyParsedModel(parseWeightsJson(content));
               return;
             } catch (fallbackErr) {
@@ -1810,7 +1979,7 @@
                       </p>
                     </div>
                     <div className="text-[11px] font-mono text-slate-500 bg-surface-950 border border-slate-800 rounded-lg px-3 py-2 w-full">
-                      Supports <span className="text-slate-300">[layers]</span>, <span className="text-slate-300">{'{ layers }'}</span>, <span className="text-slate-300">{'{ conv_layers, dense_layers }'}</span>, or Rust Debug exports
+                      Supports <span className="text-slate-300">[layers]</span>, <span className="text-slate-300">{'{ layers }'}</span>, <span className="text-slate-300">{'{ conv_layers, dense_layers }'}</span>, <span className="text-slate-300">gpt_weights.json</span>, or Rust Debug exports
                     </div>
                   </>
                 )}
