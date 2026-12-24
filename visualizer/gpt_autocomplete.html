@@ -1,0 +1,1086 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPT Word Autocomplete</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --ok: #34d399;
+      --warn: #f59e0b;
+      --error: #f87171;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 2rem 1rem 4rem;
+    }
+
+    .container {
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    header {
+      margin-bottom: 1.75rem;
+    }
+
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.75rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 1.25rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+      background: var(--surface-alt);
+    }
+
+    .dropzone:hover,
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .dropzone input[type="file"] {
+      display: none;
+    }
+
+    .dropzone-title {
+      font-weight: 600;
+      margin-bottom: 0.25rem;
+    }
+
+    .dropzone-hint {
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+
+    .status {
+      margin-top: 0.75rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      align-items: center;
+    }
+
+    .status.ok {
+      color: var(--ok);
+    }
+
+    .status.error {
+      color: var(--error);
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 0.65rem;
+      margin-top: 0.9rem;
+    }
+
+    .meta-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.55rem 0.75rem;
+    }
+
+    .meta-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .meta-value {
+      font-size: 1rem;
+      font-weight: 600;
+      margin-top: 0.15rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .input-label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 0.5rem;
+      gap: 0.75rem;
+    }
+
+    .section-title {
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .key-hint {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    kbd {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.1rem 0.38rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      color: var(--text);
+    }
+
+    .composer {
+      position: relative;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      transition: border-color 0.15s ease;
+      overflow: hidden;
+    }
+
+    .composer:focus-within {
+      border-color: var(--accent);
+    }
+
+    .composer-mirror,
+    .composer-input {
+      width: 100%;
+      min-height: 92px;
+      margin: 0;
+      padding: 0.85rem 1rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 1rem;
+      line-height: 1.5;
+      letter-spacing: 0;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      border: 0;
+    }
+
+    .composer-mirror {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      color: transparent;
+      overflow: hidden;
+    }
+
+    .composer-mirror .ghost {
+      color: rgba(148, 163, 184, 0.65);
+      background: rgba(56, 189, 248, 0.08);
+      border-radius: 3px;
+    }
+
+    .composer-input {
+      position: relative;
+      background: transparent;
+      color: var(--text);
+      caret-color: var(--accent);
+      resize: vertical;
+      outline: none;
+    }
+
+    .composer-input:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .suggestions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-top: 0.85rem;
+      min-height: 2.25rem;
+      align-items: center;
+    }
+
+    .chip {
+      appearance: none;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.42rem 0.85rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .chip:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .chip.top {
+      border-color: rgba(56, 189, 248, 0.6);
+      background: var(--accent-soft);
+    }
+
+    .chip-prob {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .empty-hint {
+      color: var(--muted);
+      font-size: 0.86rem;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-top: 1rem;
+      align-items: center;
+    }
+
+    button.btn {
+      appearance: none;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.48rem 0.9rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    button.btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    button.btn.primary {
+      background: var(--accent);
+      color: #0b1220;
+      border-color: var(--accent);
+    }
+
+    button.btn.primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+      background: var(--accent);
+    }
+
+    button.btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 1rem;
+      margin-top: 1rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .control label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+
+    .control input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+
+    .prob-list {
+      display: grid;
+      gap: 0.5rem;
+      margin-top: 0.75rem;
+    }
+
+    .prob-row {
+      display: grid;
+      grid-template-columns: 70px 1fr 56px;
+      align-items: center;
+      gap: 0.65rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+    }
+
+    .prob-char {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.2rem 0.45rem;
+      text-align: center;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .prob-track {
+      height: 10px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .prob-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.12s ease;
+    }
+
+    .prob-pct {
+      text-align: right;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .timing {
+      margin-left: auto;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>GPT Word Autocomplete</h1>
+      <p class="subtitle">
+        Upload <code>out/gpt_weights.json</code> to run your from-scratch Rust Transformer directly in the browser.
+      </p>
+    </header>
+
+    <section class="card">
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" accept=".json,application/json" />
+        <div class="dropzone-title">Drop <code>gpt_weights.json</code> here, or click to upload</div>
+        <div class="dropzone-hint">Runs 100% locally in JavaScript — nothing leaves your machine.</div>
+      </div>
+      <div class="status" id="status">No weights loaded yet.</div>
+      <div class="meta-grid" id="metaGrid" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="input-label-row">
+        <span class="section-title">Autocomplete Text Bar</span>
+        <span class="key-hint">Press <kbd>Tab</kbd> or <kbd>→</kbd> to accept inline suggestion</span>
+      </div>
+
+      <div class="composer">
+        <div class="composer-mirror" id="mirror" aria-hidden="true"></div>
+        <textarea
+          class="composer-input"
+          id="textInput"
+          placeholder="Upload gpt_weights.json first, then start typing (e.g. &quot;the &quot;)..."
+          disabled
+          spellcheck="false"
+        ></textarea>
+      </div>
+
+      <div class="suggestions" id="suggestions">
+        <span class="empty-hint">Word suggestions will appear here as you type.</span>
+      </div>
+
+      <div class="actions">
+        <button class="btn primary" id="acceptBtn" disabled>Accept Top</button>
+        <button class="btn" id="generateBtn" disabled>Continue (+40 chars)</button>
+        <button class="btn" id="clearBtn" disabled>Clear</button>
+        <span class="timing" id="timing"></span>
+      </div>
+
+      <div class="controls">
+        <div class="control">
+          <label for="tempRange"><span>Temperature</span><span id="tempVal">0.70</span></label>
+          <input type="range" id="tempRange" min="0.1" max="1.5" step="0.05" value="0.7" />
+        </div>
+        <div class="control">
+          <label for="beamRange"><span>Suggestions</span><span id="beamVal">5</span></label>
+          <input type="range" id="beamRange" min="1" max="8" step="1" value="5" />
+        </div>
+        <div class="control">
+          <label for="maxWordRange"><span>Max Word Chars</span><span id="maxWordVal">12</span></label>
+          <input type="range" id="maxWordRange" min="4" max="20" step="1" value="12" />
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">Next-Character Probabilities</div>
+      <div class="prob-list" id="probList">
+        <span class="empty-hint">Load weights and type text to inspect the model's exact distribution.</span>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const WORD_BREAKS = new Set([" ", "\n", ".", ",", "!", "?", ";", ":", "-", "(", ")", "\""]);
+
+    let model = null;
+    let currentSuggestions = [];
+    let debounceTimer = null;
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("fileInput");
+    const statusEl = document.getElementById("status");
+    const metaGrid = document.getElementById("metaGrid");
+    const textInput = document.getElementById("textInput");
+    const mirrorEl = document.getElementById("mirror");
+    const suggestionsEl = document.getElementById("suggestions");
+    const probListEl = document.getElementById("probList");
+    const acceptBtn = document.getElementById("acceptBtn");
+    const generateBtn = document.getElementById("generateBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const timingEl = document.getElementById("timing");
+    const tempRange = document.getElementById("tempRange");
+    const tempVal = document.getElementById("tempVal");
+    const beamRange = document.getElementById("beamRange");
+    const beamVal = document.getElementById("beamVal");
+    const maxWordRange = document.getElementById("maxWordRange");
+    const maxWordVal = document.getElementById("maxWordVal");
+
+    function toF64(arr) {
+      return Float64Array.from(arr);
+    }
+
+    function parseLinear(l) {
+      return {
+        inFeatures: l.in_features,
+        outFeatures: l.out_features,
+        weights: toF64(l.weights),
+        biases: toF64(l.biases),
+      };
+    }
+
+    function parseNorm(n) {
+      return {
+        dim: n.dim,
+        eps: n.eps,
+        scale: toF64(n.scale),
+      };
+    }
+
+    function loadModelFromJson(raw) {
+      if (!raw || !raw.config || !Array.isArray(raw.vocab) || !Array.isArray(raw.blocks)) {
+        throw new Error("Invalid gpt_weights.json schema (missing config, vocab, or blocks).");
+      }
+
+      const cfg = raw.config;
+      const vocab = raw.vocab;
+      const charToId = new Map();
+      vocab.forEach((ch, idx) => charToId.set(ch, idx));
+      const fallbackId = charToId.has(" ") ? charToId.get(" ") : 0;
+
+      const blocks = raw.blocks.map((b) => ({
+        norm1: parseNorm(b.norm1),
+        attn: {
+          qProj: parseLinear(b.attn.q_proj),
+          kProj: parseLinear(b.attn.k_proj),
+          vProj: parseLinear(b.attn.v_proj),
+          outProj: parseLinear(b.attn.out_proj),
+        },
+        norm2: parseNorm(b.norm2),
+        ffn: {
+          fc1: parseLinear(b.ffn.fc1),
+          fc2: parseLinear(b.ffn.fc2),
+        },
+      }));
+
+      const headDim = cfg.d_model / cfg.n_heads;
+      if (!Number.isInteger(headDim) || headDim <= 0) {
+        throw new Error("d_model must be divisible by n_heads.");
+      }
+
+      const parsed = {
+        cfg,
+        headDim,
+        vocab,
+        charToId,
+        fallbackId,
+        tokenEmbedding: toF64(raw.token_embedding),
+        posEmbedding: toF64(raw.pos_embedding),
+        blocks,
+        finalNorm: parseNorm(raw.final_norm),
+        lmHead: parseLinear(raw.lm_head),
+      };
+
+      let paramCount =
+        parsed.tokenEmbedding.length +
+        parsed.posEmbedding.length +
+        parsed.finalNorm.scale.length +
+        parsed.lmHead.weights.length +
+        parsed.lmHead.biases.length;
+
+      for (const b of parsed.blocks) {
+        paramCount += b.norm1.scale.length + b.norm2.scale.length;
+        for (const l of [b.attn.qProj, b.attn.kProj, b.attn.vProj, b.attn.outProj, b.ffn.fc1, b.ffn.fc2]) {
+          paramCount += l.weights.length + l.biases.length;
+        }
+      }
+      parsed.paramCount = paramCount;
+      return parsed;
+    }
+
+    function encodeText(m, text) {
+      const normalized = text.replace(/\r\n/g, "\n").toLowerCase();
+      const ids = [];
+      for (const ch of normalized) {
+        ids.push(m.charToId.has(ch) ? m.charToId.get(ch) : m.fallbackId);
+      }
+      return ids;
+    }
+
+    function linearForward(layer, x, batch) {
+      const inF = layer.inFeatures;
+      const outF = layer.outFeatures;
+      const w = layer.weights;
+      const b = layer.biases;
+      const out = new Float64Array(batch * outF);
+
+      for (let t = 0; t < batch; t++) {
+        const xOff = t * inF;
+        const yOff = t * outF;
+        for (let o = 0; o < outF; o++) {
+          let acc = b[o];
+          for (let i = 0; i < inF; i++) {
+            acc += x[xOff + i] * w[i * outF + o];
+          }
+          out[yOff + o] = acc;
+        }
+      }
+      return out;
+    }
+
+    function rmsNormForward(norm, x, tokens) {
+      const dim = norm.dim;
+      const invDim = 1.0 / dim;
+      const eps = norm.eps;
+      const scale = norm.scale;
+      const out = new Float64Array(x.length);
+
+      for (let t = 0; t < tokens; t++) {
+        const off = t * dim;
+        let meanSq = 0.0;
+        for (let d = 0; d < dim; d++) {
+          const v = x[off + d];
+          meanSq += v * v;
+        }
+        const invRms = 1.0 / Math.sqrt(meanSq * invDim + eps);
+        for (let d = 0; d < dim; d++) {
+          out[off + d] = x[off + d] * invRms * scale[d];
+        }
+      }
+      return out;
+    }
+
+    function attentionForward(m, attn, x, seqLen) {
+      const dModel = m.cfg.d_model;
+      const nHeads = m.cfg.n_heads;
+      const headDim = m.headDim;
+      const causal = m.cfg.causal;
+      const scale = 1.0 / Math.sqrt(headDim);
+
+      const q = linearForward(attn.qProj, x, seqLen);
+      const k = linearForward(attn.kProj, x, seqLen);
+      const v = linearForward(attn.vProj, x, seqLen);
+      const concat = new Float64Array(seqLen * dModel);
+      const rowScores = new Float64Array(seqLen);
+
+      for (let h = 0; h < nHeads; h++) {
+        const hOff = h * headDim;
+        for (let i = 0; i < seqLen; i++) {
+          const limit = causal ? i + 1 : seqLen;
+          let maxS = -Infinity;
+          for (let j = 0; j < limit; j++) {
+            let dot = 0.0;
+            const qiOff = i * dModel + hOff;
+            const kjOff = j * dModel + hOff;
+            for (let d = 0; d < headDim; d++) {
+              dot += q[qiOff + d] * k[kjOff + d];
+            }
+            const s = dot * scale;
+            rowScores[j] = s;
+            if (s > maxS) maxS = s;
+          }
+
+          let sumExp = 0.0;
+          for (let j = 0; j < limit; j++) {
+            const e = Math.exp(rowScores[j] - maxS);
+            rowScores[j] = e;
+            sumExp += e;
+          }
+          const invSum = sumExp > 0 ? 1.0 / sumExp : 0.0;
+
+          const outOff = i * dModel + hOff;
+          for (let j = 0; j < limit; j++) {
+            const w = rowScores[j] * invSum;
+            const vjOff = j * dModel + hOff;
+            for (let d = 0; d < headDim; d++) {
+              concat[outOff + d] += w * v[vjOff + d];
+            }
+          }
+        }
+      }
+
+      return linearForward(attn.outProj, concat, seqLen);
+    }
+
+    function ffnForward(ffn, x, seqLen) {
+      const h = linearForward(ffn.fc1, x, seqLen);
+      for (let i = 0; i < h.length; i++) {
+        const v = h[i];
+        const c = 0.7978845608 * (v + 0.044715 * v * v * v);
+        h[i] = 0.5 * v * (1.0 + Math.tanh(c));
+      }
+      return linearForward(ffn.fc2, h, seqLen);
+    }
+
+    function nextLogits(m, ids) {
+      const ctx = m.cfg.context;
+      const dModel = m.cfg.d_model;
+      const start = Math.max(0, ids.length - ctx);
+      const seqLen = ids.length - start;
+      let h = new Float64Array(seqLen * dModel);
+
+      for (let pos = 0; pos < seqLen; pos++) {
+        const tokOff = ids[start + pos] * dModel;
+        const posOff = pos * dModel;
+        for (let d = 0; d < dModel; d++) {
+          h[posOff + d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
+        }
+      }
+
+      for (const block of m.blocks) {
+        const n1 = rmsNormForward(block.norm1, h, seqLen);
+        const a = attentionForward(m, block.attn, n1, seqLen);
+        const h1 = new Float64Array(h.length);
+        for (let i = 0; i < h.length; i++) {
+          h1[i] = h[i] + a[i];
+        }
+
+        const n2 = rmsNormForward(block.norm2, h1, seqLen);
+        const f = ffnForward(block.ffn, n2, seqLen);
+        const out = new Float64Array(h.length);
+        for (let i = 0; i < h.length; i++) {
+          out[i] = h1[i] + f[i];
+        }
+        h = out;
+      }
+
+      const normOut = rmsNormForward(m.finalNorm, h, seqLen);
+      const last = normOut.subarray((seqLen - 1) * dModel, seqLen * dModel);
+      return linearForward(m.lmHead, last, 1);
+    }
+
+    function softmax(logits, temperature = 1.0) {
+      const t = Math.max(1e-6, temperature);
+      let maxL = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        if (logits[i] > maxL) maxL = logits[i];
+      }
+      const probs = new Float64Array(logits.length);
+      let sum = 0.0;
+      for (let i = 0; i < logits.length; i++) {
+        const e = Math.exp((logits[i] - maxL) / t);
+        probs[i] = e;
+        sum += e;
+      }
+      const inv = sum > 0 ? 1.0 / sum : 0.0;
+      for (let i = 0; i < probs.length; i++) {
+        probs[i] *= inv;
+      }
+      return probs;
+    }
+
+    function sampleIndex(probs) {
+      let r = Math.random();
+      for (let i = 0; i < probs.length; i++) {
+        if (r < probs[i]) return i;
+        r -= probs[i];
+      }
+      return probs.length - 1;
+    }
+
+    function formatCharLabel(ch) {
+      if (ch === " ") return "space";
+      if (ch === "\n") return "\\n";
+      if (ch === "\t") return "\\t";
+      return ch;
+    }
+
+    /**
+     * Beam-searches character completions until hitting a word boundary.
+     * If the user is at a word boundary (trailing space), completes the next word.
+     */
+    function suggestWords(m, text, numSuggestions, maxWordChars, temperature) {
+      const baseIds = encodeText(m, text);
+      if (baseIds.length === 0) {
+        baseIds.push(m.fallbackId);
+      }
+
+      const firstLogits = nextLogits(m, baseIds);
+      const firstProbs = softmax(firstLogits, temperature);
+
+      const beamWidth = Math.max(numSuggestions * 2, 6);
+      const branchFactor = 4;
+
+      const topNext = [];
+      for (let i = 0; i < firstProbs.length; i++) {
+        topNext.push({ id: i, prob: firstProbs[i] });
+      }
+      topNext.sort((a, b) => b.prob - a.prob);
+
+      let beams = topNext.slice(0, beamWidth).map((item) => {
+        const ch = m.vocab[item.id] ?? " ";
+        return {
+          ids: baseIds.concat([item.id]),
+          text: ch,
+          logProb: Math.log(Math.max(item.prob, 1e-12)),
+          done: false,
+        };
+      });
+
+      const finished = [];
+
+      for (let step = 1; step < maxWordChars; step++) {
+        const active = beams.filter((b) => !b.done);
+        if (active.length === 0) break;
+
+        const nextBeams = [];
+        for (const beam of active) {
+          const lastChar = beam.text[beam.text.length - 1];
+          // Stop after completing a full word (skip leading break char if step === 1).
+          if (step > 1 && WORD_BREAKS.has(lastChar) && beam.text.trim().length > 0) {
+            finished.push({ text: beam.text, logProb: beam.logProb });
+            continue;
+          }
+
+          const logits = nextLogits(m, beam.ids);
+          const probs = softmax(logits, temperature);
+          const ranked = [];
+          for (let i = 0; i < probs.length; i++) {
+            ranked.push({ id: i, prob: probs[i] });
+          }
+          ranked.sort((a, b) => b.prob - a.prob);
+
+          for (let k = 0; k < Math.min(branchFactor, ranked.length); k++) {
+            const pick = ranked[k];
+            const ch = m.vocab[pick.id] ?? " ";
+            const newText = beam.text + ch;
+            const newLogProb = beam.logProb + Math.log(Math.max(pick.prob, 1e-12));
+            if (WORD_BREAKS.has(ch) && newText.trim().length > 0) {
+              finished.push({ text: newText, logProb: newLogProb });
+            } else {
+              nextBeams.push({
+                ids: beam.ids.concat([pick.id]),
+                text: newText,
+                logProb: newLogProb,
+                done: false,
+              });
+            }
+          }
+        }
+
+        nextBeams.sort((a, b) => b.logProb / b.text.length - a.logProb / a.text.length);
+        beams = nextBeams.slice(0, beamWidth);
+      }
+
+      for (const b of beams) {
+        if (b.text.length > 0) {
+          finished.push({ text: b.text, logProb: b.logProb });
+        }
+      }
+
+      // Deduplicate by trimmed text and rank by length-normalized log-prob.
+      const dedup = new Map();
+      for (const cand of finished) {
+        const display = cand.text.replace(/\s+$/, "");
+        if (!display) continue;
+        const score = cand.logProb / Math.max(cand.text.length, 1);
+        const prev = dedup.get(display);
+        if (!prev || score > prev.score) {
+          dedup.set(display, { text: cand.text, display, score });
+        }
+      }
+
+      const sorted = Array.from(dedup.values()).sort((a, b) => b.score - a.score);
+      const top = sorted.slice(0, numSuggestions);
+
+      // Convert scores to relative display weights.
+      let maxScore = -Infinity;
+      for (const s of top) if (s.score > maxScore) maxScore = s.score;
+      let sumW = 0;
+      for (const s of top) {
+        s.weight = Math.exp(s.score - maxScore);
+        sumW += s.weight;
+      }
+      for (const s of top) {
+        s.pct = sumW > 0 ? (s.weight / sumW) * 100 : 0;
+      }
+
+      return { suggestions: top, topChars: topNext.slice(0, 6) };
+    }
+
+    function escapeHtml(s) {
+      return s
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function renderMirror() {
+      const value = textInput.value;
+      const ghost = currentSuggestions.length > 0 ? currentSuggestions[0].display : "";
+      mirrorEl.innerHTML = escapeHtml(value) + (ghost ? `<span class="ghost">${escapeHtml(ghost)}</span>` : "");
+      mirrorEl.scrollTop = textInput.scrollTop;
+    }
+
+    function renderSuggestions(topChars) {
+      suggestionsEl.innerHTML = "";
+      if (currentSuggestions.length === 0) {
+        suggestionsEl.innerHTML = '<span class="empty-hint">No suggestions available.</span>';
+        acceptBtn.disabled = true;
+      } else {
+        acceptBtn.disabled = false;
+        currentSuggestions.forEach((s, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip" + (idx === 0 ? " top" : "");
+          const label = document.createElement("span");
+          label.textContent = s.display;
+          const prob = document.createElement("span");
+          prob.className = "chip-prob";
+          prob.textContent = `${s.pct.toFixed(0)}%`;
+          btn.appendChild(label);
+          btn.appendChild(prob);
+          btn.addEventListener("click", () => acceptSuggestion(s));
+          suggestionsEl.appendChild(btn);
+        });
+      }
+
+      probListEl.innerHTML = "";
+      if (!topChars || topChars.length === 0) {
+        probListEl.innerHTML = '<span class="empty-hint">Load weights and type text to inspect the model\'s exact distribution.</span>';
+        return;
+      }
+      for (const item of topChars) {
+        const ch = model.vocab[item.id] ?? "?";
+        const pct = item.prob * 100;
+        const row = document.createElement("div");
+        row.className = "prob-row";
+        row.innerHTML = `
+          <div class="prob-char">${escapeHtml(formatCharLabel(ch))}</div>
+          <div class="prob-track"><div class="prob-fill" style="width:${Math.max(1, pct).toFixed(1)}%"></div></div>
+          <div class="prob-pct">${pct.toFixed(1)}%</div>
+        `;
+        probListEl.appendChild(row);
+      }
+    }
+
+    function acceptSuggestion(suggestion) {
+      if (!suggestion) return;
+      const toInsert = suggestion.text.replace(/\n$/, "");
+      textInput.value += toInsert.endsWith(" ") || WORD_BREAKS.has(toInsert[toInsert.length - 1])
+        ? toInsert
+        : toInsert + " ";
+      textInput.focus();
+      updateAutocomplete();
+    }
+
+    function updateAutocomplete() {
+      if (!model) return;
+      const value = textInput.value;
+      if (!value) {
+        currentSuggestions = [];
+        renderMirror();
+        renderSuggestions([]);
+        timingEl.textContent = "";
+        return;
+      }
+
+      const t0 = performance.now();
+      const temperature = parseFloat(tempRange.value);
+      const numSuggestions = parseInt(beamRange.value, 10);
+      const maxWordChars = parseInt(maxWordRange.value, 10);
+      const result = suggestWords(model, value, numSuggestions, maxWordChars, temperature);
+      const elapsed = performance.now() - t0;
+
+      currentSuggestions = result.suggestions;
+      renderMirror();
+      renderSuggestions(result.topChars);
+      timingEl.textContent = `${elapsed.toFixed(0)} ms`;
+    }
+
+    function scheduleUpdate() {
+      clearTimeout(debounceTimer);
+      renderMirror();
+      debounceTimer = setTimeout(updateAutocomplete, 60);
+    }
+
+    function handleContinue() {
+      if (!model) return;
+      const temperature = parseFloat(tempRange.value);
+      let ids = encodeText(model, textInput.value || "the ");
+      if (ids.length === 0) ids = [model.fallbackId];
+      let appended = "";
+      for (let i = 0; i < 40; i++) {
+        const logits = nextLogits(model, ids);
+        const probs = softmax(logits, temperature);
+        const pick = sampleIndex(probs);
+        ids.push(pick);
+        appended += model.vocab[pick] ?? "";
+      }
+      if (!textInput.value) textInput.value = "the ";
+      textInput.value += appended;
+      textInput.focus();
+      updateAutocomplete();
+    }
+
+    function renderMeta(m) {
+      const items = [
+        ["Layers", m.cfg.n_layers],
+        ["d_model", m.cfg.d_model],
+        ["Heads", m.cfg.n_heads],
+        ["d_ff", m.cfg.d_ff],
+        ["Context", m.cfg.context],
+        ["Vocab", m.vocab.length],
+        ["Params", m.paramCount.toLocaleString()],
+      ];
+      metaGrid.innerHTML = items
+        .map(
+          ([k, v]) =>
+            `<div class="meta-item"><div class="meta-label">${k}</div><div class="meta-value">${v}</div></div>`
+        )
+        .join("");
+      metaGrid.hidden = false;
+    }
+
+    async function loadFile(file) {
+      try {
+        statusEl.className = "status";
+        statusEl.textContent = `Loading ${file.name}...`;
+        const text = await file.text();
+        const json = JSON.parse(text);
+        model = loadModelFromJson(json);
+
+        statusEl.className = "status ok";
+        statusEl.textContent = `Loaded ${file.name} successfully.`;
+        renderMeta(model);
+
+        textInput.disabled = false;
+        textInput.placeholder = 'Start typing (e.g. "the ") and press Tab to autocomplete...';
+        generateBtn.disabled = false;
+        clearBtn.disabled = false;
+        textInput.focus();
+        updateAutocomplete();
+      } catch (err) {
+        model = null;
+        metaGrid.hidden = true;
+        textInput.disabled = true;
+        acceptBtn.disabled = true;
+        generateBtn.disabled = true;
+        clearBtn.disabled = true;
+        statusEl.className = "status error";
+        statusEl.textContent = `Failed to load weights: ${err.message}`;
+      }
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (file) loadFile(file);
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) loadFile(file);
+    });
+
+    textInput.addEventListener("input", scheduleUpdate);
+    textInput.addEventListener("scroll", () => {
+      mirrorEl.scrollTop = textInput.scrollTop;
+    });
+    textInput.addEventListener("keydown", (e) => {
+      if ((e.key === "Tab" || (e.key === "ArrowRight" && textInput.selectionStart === textInput.value.length)) && currentSuggestions.length > 0) {
+        e.preventDefault();
+        acceptSuggestion(currentSuggestions[0]);
+      }
+    });
+
+    acceptBtn.addEventListener("click", () => acceptSuggestion(currentSuggestions[0]));
+    generateBtn.addEventListener("click", handleContinue);
+    clearBtn.addEventListener("click", () => {
+      textInput.value = "";
+      textInput.focus();
+      updateAutocomplete();
+    });
+
+    tempRange.addEventListener("input", () => {
+      tempVal.textContent = parseFloat(tempRange.value).toFixed(2);
+      scheduleUpdate();
+    });
+    beamRange.addEventListener("input", () => {
+      beamVal.textContent = beamRange.value;
+      scheduleUpdate();
+    });
+    maxWordRange.addEventListener("input", () => {
+      maxWordVal.textContent = maxWordRange.value;
+      scheduleUpdate();
+    });
+  </script>
+</body>
+</html>

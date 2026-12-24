@@ -7,3 +7,6 @@ we have to create optimizers
 
 we created the optimizers that improved models weights and their accuracy.
 we now have to create a transformer for text generation and stuff like that.
+
+
+we used https://data.mendeley.com/datasets/jnb2xp9m4r/2 to get sentences for text generation

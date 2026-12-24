@@ -6,3 +6,4 @@ pub mod run;
 pub mod layers;
 pub mod optimizer;
 pub mod transformer;
+pub mod gpt;

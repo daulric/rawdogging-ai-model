@@ -4,10 +4,12 @@ pub mod norm;
 pub mod attention;
 pub mod ffn;
 pub mod block;
+pub mod model;
 
-pub use attention::MultiHeadAttention;
-pub use block::TransformerBlock;
-pub use ffn::FeedForward;
+pub use attention::{AttentionCache, MultiHeadAttention};
+pub use block::{TransformerBlock, TransformerBlockCache};
+pub use ffn::{FeedForward, FeedForwardCache};
+pub use model::{Transformer, TransformerCache};
 pub use norm::RmsNorm;
 
 #[derive(Debug, Clone)]
