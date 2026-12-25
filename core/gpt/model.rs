@@ -54,11 +54,12 @@ impl GptModel {
 
         let mut lm_head = Linear::new(cfg.d_model, cfg.vocab_size)?;
         let head_scale = (2.0 / (cfg.d_model + cfg.vocab_size) as f64).sqrt();
+        
         for weight in &mut lm_head.weights {
             *weight = rng.random_range(-head_scale..head_scale);
         }
 
-        Ok(Self {
+        return Ok(Self {
             grad_token_embedding: vec![0.0; cfg.vocab_size * cfg.d_model],
             token_embedding,
             grad_pos_embedding: vec![0.0; cfg.context * cfg.d_model],
@@ -180,12 +181,9 @@ impl GptModel {
 
     /// Runs a full causal forward + backward pass and accumulates gradients across all
     /// positions `0..inputs.len()` (predicting `targets[t]` from `inputs[0..=t]`).
-    pub fn accumulate_sequence_grad(
-        &mut self,
-        inputs: &[usize],
-        targets: &[usize],
-    ) -> Result<f64, &'static str> {
+    pub fn accumulate_sequence_grad(&mut self, inputs: &[usize], targets: &[usize]) -> Result<f64, &'static str> {
         let seq_len = inputs.len();
+
         if seq_len == 0 || seq_len != targets.len() || seq_len > self.context {
             return Err("invalid sequence length for accumulate_sequence_grad");
         }
@@ -233,22 +231,21 @@ impl GptModel {
             }
         }
 
-        Ok(total_loss * inv_seq)
+        return Ok(total_loss * inv_seq)
     }
 
-    pub fn sequence_loss(
-        &self,
-        inputs: &[usize],
-        targets: &[usize],
-    ) -> Result<f64, &'static str> {
+    pub fn sequence_loss(&self, inputs: &[usize], targets: &[usize]) -> Result<f64, &'static str> {
         let seq_len = inputs.len();
+
         if seq_len == 0 || seq_len != targets.len() || seq_len > self.context {
             return Err("invalid sequence length for sequence_loss");
         }
+
         let x = self.embed_context(inputs);
         let h = self.transformer.forward(&x, seq_len)?;
         let logits = self.lm_head.forward(&h, seq_len)?;
         let mut total_loss = 0.0;
+
         for t in 0..seq_len {
             let base = t * self.vocab_size;
             let row = &logits[base..base + self.vocab_size];
@@ -257,53 +254,46 @@ impl GptModel {
             let log_prob = (row[targets[t]] - max_logit) - sum_exp.max(1e-12).ln();
             total_loss += -log_prob;
         }
-        Ok(total_loss / seq_len as f64)
+
+        return Ok(total_loss / seq_len as f64)
     }
 
-    pub fn generate(
-        &self,
-        vocab: &Vocab,
-        seed: &str,
-        steps: usize,
-        temperature: f64,
-    ) -> Result<String, &'static str> {
-        self.generate_top_p(vocab, seed, steps, temperature, 0.9, false)
+    pub fn generate(&self, vocab: &Vocab, seed: &str,  steps: usize, temperature: f64,) -> Result<String, &'static str> {
+        return self.generate_top_p(vocab, seed, steps, temperature, 0.9, false)
     }
 
-    /// Generates text using temperature + top-p (nucleus) sampling with a light
-    /// repetition penalty over recent characters so phrases don't loop.
-    pub fn generate_top_p(
-        &self,
-        vocab: &Vocab,
-        seed: &str,
-        max_steps: usize,
-        temperature: f64,
-        top_p: f64,
-        stop_at_sentence: bool,
-    ) -> Result<String, &'static str> {
+    pub fn generate_top_p(&self, vocab: &Vocab, seed: &str, max_steps: usize, temperature: f64, top_p: f64, stop_at_sentence: bool) -> Result<String, &'static str> {
         let mut ids = vocab.encode(seed);
+
         if ids.is_empty() {
             ids.push(vocab.fallback_id);
         }
+
         let seed_len = ids.len();
-        let rep_penalty = 1.15;
 
         for _ in 0..max_steps {
             let mut logits = self.next_logits(&ids)?;
-            // Penalize characters that appeared in the last 16 tokens to break phrase loops.
-            let win_start = ids.len().saturating_sub(16);
-            for &recent_id in &ids[win_start..] {
-                if let Some(l) = logits.get_mut(recent_id) {
-                    if *l > 0.0 {
-                        *l /= rep_penalty;
-                    } else {
-                        *l *= rep_penalty;
+            // Break 5-token phrase loops without penalizing normal spaces/vowels.
+            let gen_len = ids.len() - seed_len;
+
+            if gen_len >= 8 {
+                let tail = &ids[ids.len() - 5..];
+                let history = &ids[seed_len..ids.len() - 1];
+                for pos in (0..history.len().saturating_sub(5)).rev() {
+                    if &history[pos..pos + 5] == tail {
+                        let repeat_id = history[pos + 5];
+                        if let Some(l) = logits.get_mut(repeat_id) {
+                            *l -= 4.0;
+                        }
+                        break;
                     }
                 }
             }
+
             let next_id = sample_top_p(&logits, temperature, top_p);
             ids.push(next_id);
-            if stop_at_sentence && ids.len() > seed_len {
+
+            if stop_at_sentence && ids.len() > seed_len + 2 {
                 if let Some(&ch) = vocab.chars.get(next_id) {
                     if matches!(ch, '.' | '?' | '!' | '\n') {
                         break;
@@ -311,7 +301,8 @@ impl GptModel {
                 }
             }
         }
-        Ok(vocab.decode(&ids))
+
+        return Ok(vocab.decode(&ids))
     }
 }
 

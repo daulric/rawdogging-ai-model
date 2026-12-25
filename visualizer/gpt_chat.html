@@ -763,14 +763,8 @@
 
         let reply = "";
         let sentencesDone = 0;
-        const repPenalty = 1.18;
 
         for (let i = 0; i < maxChars; i++) {
-          const winStart = Math.max(0, winIds.length - 24);
-          for (let r = winStart; r < winIds.length; r++) {
-            const rid = winIds[r];
-            logits[rid] = logits[rid] > 0 ? logits[rid] / repPenalty : logits[rid] * repPenalty;
-          }
           if (reply.length >= 8) {
             const tail = reply.slice(-5);
             const prevIdx = reply.slice(0, -1).lastIndexOf(tail);
@@ -1203,9 +1197,44 @@
       finishBotTurn(reply, elapsed, metaOverride);
     }
 
+    function inferToolCall(userText) {
+      const clean = String(userText || "").trim().toLowerCase().replace(/[?.!]+$/, "").trim();
+      if (
+        clean === "what time is it" ||
+        clean === "what's the time" ||
+        clean === "whats the time" ||
+        clean === "current time" ||
+        clean === "tell me the time" ||
+        clean === "time" ||
+        clean.startsWith("what time is it ")
+      ) {
+        return { name: "time", arg: "", raw: "(time)" };
+      }
+
+      for (const prefix of ["calculate ", "compute ", "eval ", "evaluate ", "what is ", "what's "]) {
+        if (clean.startsWith(prefix)) {
+          const expr = clean.slice(prefix.length).trim();
+          const hasDigit = /\d/.test(expr);
+          const hasOp = /[+\-*/%]/.test(expr);
+          const onlyMath = /^[0-9+\-*/%().\s]+$/.test(expr);
+          if (hasDigit && (hasOp || prefix === "calculate " || prefix === "compute ") && onlyMath) {
+            return { name: "calc", arg: expr, raw: `(calc: ${expr})` };
+          }
+        }
+      }
+
+      for (const prefix of ["search for ", "search ", "look up ", "find info about ", "wiki "]) {
+        if (clean.startsWith(prefix)) {
+          const q = clean.slice(prefix.length).trim();
+          if (q) return { name: "search", arg: q, raw: `(search: ${q})` };
+        }
+      }
+      return null;
+    }
+
     async function finishBotTurn(reply, elapsed) {
       if (toolMode.value === "auto" && pendingToolState && !pendingToolState.ranTool) {
-        const call = parseToolCall(reply);
+        const call = parseToolCall(reply) || inferToolCall(pendingToolState.userText);
         if (call) {
           pendingToolState.ranTool = true;
           appendMessage("tool", `Executing ${call.name}${call.arg ? `("${call.arg}")` : "()"}...`);
@@ -1321,7 +1350,7 @@
       }
 
       const prompt = buildPrompt(text);
-      pendingToolState = { basePrompt: prompt, ranTool: false };
+      pendingToolState = { basePrompt: prompt, userText: text, ranTool: false };
       runGeneration(prompt);
     }
 

@@ -202,21 +202,10 @@ pub fn reply_uses_tool_data(call: &ToolCall, obs: &str, reply: &str) -> bool {
     }
 }
 
-/// Executes `call`, feeds the observation back to `model`, and guarantees the final
-/// reply is a proper sentence grounded in the tool's output.
-pub fn answer_with_tool(
-    model: &GptModel,
-    vocab: &Vocab,
-    user_message: &str,
-    call: ToolCall,
-    max_steps: usize,
-    temperature: f64,
-    top_p: f64,
-) -> Result<ToolRunResult, &'static str> {
+pub fn answer_with_tool(model: &GptModel, vocab: &Vocab, user_message: &str, call: ToolCall, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
     let obs = execute_tool(&call.name, &call.arg);
     let follow_prompt = format!("q: {}\na: {}\nobs: {obs}\na: ", user_message.trim(), call.raw);
-    let second_full =
-        model.generate_top_p(vocab, &follow_prompt, max_steps, temperature, top_p, true)?;
+    let second_full = model.generate_top_p(vocab, &follow_prompt, max_steps, temperature, top_p, true)?;
     let model_reply = extract_reply(&second_full, &follow_prompt);
 
     let final_reply = if reply_uses_tool_data(&call, &obs, &model_reply) {
@@ -225,11 +214,74 @@ pub fn answer_with_tool(
         format_tool_sentence(&call, &obs)
     };
 
-    Ok(ToolRunResult {
+    return Ok(ToolRunResult {
         tool_call: Some(call),
         observation: Some(obs),
         reply: final_reply,
     })
+}
+
+pub fn infer_tool_call(user_message: &str) -> Option<ToolCall> {
+    let trimmed = user_message.trim();
+    let lower = trimmed.to_lowercase();
+    let clean = lower.trim_end_matches(['?', '.', '!']).trim();
+
+    if matches!(
+        clean,
+        "what time is it"
+            | "what's the time"
+            | "whats the time"
+            | "current time"
+            | "tell me the time"
+            | "time"
+    ) || clean.starts_with("what time is it ")
+    {
+        return Some(ToolCall {
+            name: "time".to_string(),
+            arg: String::new(),
+            raw: "(time)".to_string(),
+        });
+    }
+
+    for prefix in [
+        "calculate ",
+        "compute ",
+        "eval ",
+        "evaluate ",
+        "what is ",
+        "what's ",
+    ] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            let expr = rest.trim();
+            let has_digit = expr.chars().any(|c| c.is_ascii_digit());
+            let has_op = expr.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '%'));
+            let only_math = expr
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '%' | '(' | ')' | '.' | ' '));
+            if has_digit && (has_op || prefix == "calculate " || prefix == "compute ") && only_math {
+                return Some(ToolCall {
+                    name: "calc".to_string(),
+                    arg: expr.to_string(),
+                    raw: format!("(calc: {expr})"),
+                });
+            }
+        }
+    }
+
+    for prefix in ["search for ", "search ", "look up ", "find info about ", "wiki "] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            let q = rest.trim();
+            if !q.is_empty() {
+                return Some(ToolCall {
+                    name: "search".to_string(),
+                    arg: q.to_string(),
+                    raw: format!("(search: {q})"),
+                });
+            }
+        }
+    }
+
+    return None
 }
 
 pub fn run_chat_with_tools(model: &GptModel, vocab: &Vocab, user_message: &str, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
@@ -237,7 +289,7 @@ pub fn run_chat_with_tools(model: &GptModel, vocab: &Vocab, user_message: &str, 
     let first_full = model.generate_top_p(vocab, &base_prompt, max_steps, temperature, top_p, true)?;
     let first_reply = extract_reply(&first_full, &base_prompt);
 
-    if let Some(call) = parse_tool_call(&first_reply) {
+    if let Some(call) = parse_tool_call(&first_reply).or_else(|| infer_tool_call(user_message)) {
         return answer_with_tool(model, vocab, user_message, call, max_steps, temperature, top_p);
     }
 
