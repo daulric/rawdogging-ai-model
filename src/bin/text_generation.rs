@@ -4,7 +4,7 @@ use rawdogging_ai_model::core::gpt::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let raw = get_data_set_txt("./data/text/total_merged.txt")?;
+    let raw = get_data_set_txt("./data/text/english_corpus.txt")?;
     let normalized = raw.replace("\r\n", "\n").to_lowercase();
     let vocab = Vocab::from_text(&normalized);
     let tokens = vocab.encode(&normalized);

@@ -1502,7 +1502,28 @@
       }
 
       let appended = "";
+      const repPenalty = 1.18;
       for (let i = 0; i < maxChars; i++) {
+        // Apply repetition penalty over the last 24 tokens so phrases like
+        // "of the country of the country" cannot loop endlessly.
+        const winStart = Math.max(0, winIds.length - 24);
+        for (let r = winStart; r < winIds.length; r++) {
+          const rid = winIds[r];
+          logits[rid] = logits[rid] > 0 ? logits[rid] / repPenalty : logits[rid] * repPenalty;
+        }
+        // Extra n-gram loop breaker: if the last 5 chars already appeared earlier in `appended`,
+        // strongly penalize the character that would repeat that exact phrase.
+        if (appended.length >= 8) {
+          const tail = appended.slice(-5);
+          const prevIdx = appended.slice(0, -1).lastIndexOf(tail);
+          if (prevIdx !== -1 && prevIdx + tail.length < appended.length) {
+            const repeatChar = appended[prevIdx + tail.length];
+            const repeatId = m.charToId.get(repeatChar);
+            if (repeatId !== undefined) {
+              logits[repeatId] -= 4.0;
+            }
+          }
+        }
         softmaxInto(logits, temperature, probs);
         const pick = sampleTopP(probs, topP);
         const ch = m.vocab[pick] ?? "";

@@ -270,8 +270,8 @@ impl GptModel {
         self.generate_top_p(vocab, seed, steps, temperature, 0.9, false)
     }
 
-    /// Generates text using temperature + top-p (nucleus) sampling. When `stop_at_sentence`
-    /// is true, stops as soon as `.`, `?`, `!`, or `\n` is generated after the seed.
+    /// Generates text using temperature + top-p (nucleus) sampling with a light
+    /// repetition penalty over recent characters so phrases don't loop.
     pub fn generate_top_p(
         &self,
         vocab: &Vocab,
@@ -286,9 +286,21 @@ impl GptModel {
             ids.push(vocab.fallback_id);
         }
         let seed_len = ids.len();
+        let rep_penalty = 1.15;
 
         for _ in 0..max_steps {
-            let logits = self.next_logits(&ids)?;
+            let mut logits = self.next_logits(&ids)?;
+            // Penalize characters that appeared in the last 16 tokens to break phrase loops.
+            let win_start = ids.len().saturating_sub(16);
+            for &recent_id in &ids[win_start..] {
+                if let Some(l) = logits.get_mut(recent_id) {
+                    if *l > 0.0 {
+                        *l /= rep_penalty;
+                    } else {
+                        *l *= rep_penalty;
+                    }
+                }
+            }
             let next_id = sample_top_p(&logits, temperature, top_p);
             ids.push(next_id);
             if stop_at_sentence && ids.len() > seed_len {
