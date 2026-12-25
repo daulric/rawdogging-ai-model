@@ -235,6 +235,20 @@
       border-bottom-left-radius: 4px;
     }
 
+    .msg.tool {
+      align-self: flex-start;
+      max-width: 88%;
+    }
+
+    .msg.tool .msg-bubble {
+      background: rgba(56, 189, 248, 0.08);
+      border-color: rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      line-height: 1.4;
+    }
+
     .msg-meta {
       font-size: 0.72rem;
       color: var(--muted);
@@ -356,8 +370,12 @@
         <span class="chat-title">Conversation</span>
         <div class="chat-header-actions">
           <select class="select-mode" id="promptMode" title="How your message is fed into the model">
-            <option value="continue">Prompt: Direct Continuation</option>
             <option value="dialogue">Prompt: Dialogue (Q/A)</option>
+            <option value="continue">Prompt: Direct Continuation</option>
+          </select>
+          <select class="select-mode" id="toolMode" title="Enable live tool execution for (search: ...), (calc: ...), (time), and /commands">
+            <option value="auto">Tools: Auto (Search / Calc / Time)</option>
+            <option value="off">Tools: Off</option>
           </select>
           <button class="btn" id="clearBtn" disabled>Clear</button>
         </div>
@@ -365,7 +383,7 @@
 
       <div class="messages" id="messages">
         <div class="empty-chat" id="emptyChat">
-          Upload <code>gpt_weights.json</code> above, then type a message or sentence starter below to get a response.
+          Upload <code>gpt_weights.json</code> or <code>gpt_chat_weights.json</code> above, then send a message or command like <code>/search mars</code>, <code>/calc 24 * 17</code>, or <code>/time</code>.
         </div>
       </div>
 
@@ -418,6 +436,7 @@
     const sendBtn = document.getElementById("sendBtn");
     const clearBtn = document.getElementById("clearBtn");
     const promptMode = document.getElementById("promptMode");
+    const toolMode = document.getElementById("toolMode");
     const tempRange = document.getElementById("tempRange");
     const tempVal = document.getElementById("tempVal");
     const topPRange = document.getElementById("topPRange");
@@ -891,7 +910,7 @@
 
       const roleEl = document.createElement("div");
       roleEl.className = "msg-role";
-      roleEl.textContent = role === "user" ? "You" : "GPT";
+      roleEl.textContent = role === "user" ? "You" : (role === "tool" ? "Tool" : "GPT");
 
       const bubble = document.createElement("div");
       bubble.className = "msg-bubble";
@@ -910,6 +929,313 @@
       messagesEl.appendChild(wrap);
       messagesEl.scrollTop = messagesEl.scrollHeight;
       return wrap;
+    }
+
+    function safeEvalMath(expr) {
+      const tokens = [];
+      let i = 0;
+      const s = String(expr || "").trim();
+      while (i < s.length) {
+        const ch = s[i];
+        if (ch === " " || ch === "\t") { i++; continue; }
+        if ("+-*/%()".includes(ch)) { tokens.push(ch); i++; continue; }
+        if ((ch >= "0" && ch <= "9") || ch === ".") {
+          let num = "";
+          while (i < s.length && ((s[i] >= "0" && s[i] <= "9") || s[i] === ".")) {
+            num += s[i++];
+          }
+          const val = Number(num);
+          if (!Number.isFinite(val)) throw new Error("Invalid number");
+          tokens.push(val);
+          continue;
+        }
+        throw new Error(`Unsupported character "${ch}"`);
+      }
+      let pos = 0;
+      function parseExpr() {
+        let val = parseTerm();
+        while (pos < tokens.length && (tokens[pos] === "+" || tokens[pos] === "-")) {
+          const op = tokens[pos++];
+          const rhs = parseTerm();
+          val = op === "+" ? val + rhs : val - rhs;
+        }
+        return val;
+      }
+      function parseTerm() {
+        let val = parseFactor();
+        while (pos < tokens.length && (tokens[pos] === "*" || tokens[pos] === "/" || tokens[pos] === "%")) {
+          const op = tokens[pos++];
+          const rhs = parseFactor();
+          if ((op === "/" || op === "%") && rhs === 0) throw new Error("Division by zero");
+          val = op === "*" ? val * rhs : (op === "/" ? val / rhs : val % rhs);
+        }
+        return val;
+      }
+      function parseFactor() {
+        if (tokens[pos] === "-") { pos++; return -parseFactor(); }
+        if (tokens[pos] === "+") { pos++; return parseFactor(); }
+        if (tokens[pos] === "(") {
+          pos++;
+          const val = parseExpr();
+          if (tokens[pos] !== ")") throw new Error("Missing closing ')'");
+          pos++;
+          return val;
+        }
+        const tok = tokens[pos++];
+        if (typeof tok !== "number") throw new Error("Unexpected token");
+        return tok;
+      }
+      const res = parseExpr();
+      if (pos !== tokens.length || !Number.isFinite(res)) throw new Error("Invalid expression");
+      return Number.isInteger(res) ? String(res) : Number(res.toFixed(6)).toString();
+    }
+
+    function trimToSentence(text, maxChars = 240) {
+      const trimmed = String(text || "").trim();
+      if (trimmed.length <= maxChars) return trimmed;
+      const prefix = trimmed.slice(0, maxChars);
+      const lastPunct = Math.max(prefix.lastIndexOf("."), prefix.lastIndexOf("!"), prefix.lastIndexOf("?"));
+      if (lastPunct >= 20) {
+        return prefix.slice(0, lastPunct + 1).trim();
+      }
+      const lastSpace = prefix.lastIndexOf(" ");
+      if (lastSpace > 0) {
+        const cut = prefix.slice(0, lastSpace).replace(/[,;:\-]+$/, "").trim();
+        if (cut) return `${cut}.`;
+      }
+      return `${prefix.trim()}.`;
+    }
+
+    function capitalizeSentences(text) {
+      let out = "";
+      let capNext = true;
+      for (const ch of String(text || "")) {
+        if (capNext && /[a-zA-Z]/.test(ch)) {
+          out += ch.toUpperCase();
+          capNext = false;
+        } else {
+          out += ch;
+          if (ch === "." || ch === "!" || ch === "?") {
+            capNext = true;
+          } else if (!/\s/.test(ch)) {
+            capNext = false;
+          }
+        }
+      }
+      return out;
+    }
+
+    function ensureSentenceEnd(text) {
+      const t = String(text || "").trim();
+      if (!t) return "";
+      return /[.!?]$/.test(t) ? t : `${t}.`;
+    }
+
+    function formatToolSentence(call, obs) {
+      const obsTrim = String(obs || "").trim();
+      const argTrim = String(call?.arg || "").trim();
+      if (call?.name === "calc") {
+        if (obsTrim.startsWith("calc error:")) {
+          const errClean = obsTrim.slice("calc error:".length).trim().replace(/\.$/, "");
+          return argTrim
+            ? `I could not calculate "${argTrim}" because of an error: ${errClean}.`
+            : `I could not calculate that expression because of an error: ${errClean}.`;
+        }
+        return argTrim ? `The result of ${argTrim} is ${obsTrim}.` : `The answer is ${obsTrim}.`;
+      }
+      if (call?.name === "time") {
+        if (!obsTrim || obsTrim === "unknown time") {
+          return "I could not determine the current time.";
+        }
+        return `It is currently ${obsTrim}.`;
+      }
+      if (call?.name === "search") {
+        if (
+          obsTrim.startsWith("search error:") ||
+          obsTrim.startsWith("no wikipedia results") ||
+          obsTrim.startsWith("empty search query")
+        ) {
+          const errClean = obsTrim.replace(/\.$/, "");
+          return argTrim
+            ? `I could not find information about "${argTrim}": ${errClean}.`
+            : `I could not complete the search: ${errClean}.`;
+        }
+        const sentence = ensureSentenceEnd(capitalizeSentences(obsTrim));
+        if (sentence.split(/\s+/).length < 3 && argTrim) {
+          return `Here is what I found for ${argTrim}: ${sentence}`;
+        }
+        return sentence;
+      }
+      return ensureSentenceEnd(capitalizeSentences(obsTrim));
+    }
+
+    function replyUsesToolData(call, obs, reply) {
+      const r = String(reply || "").trim();
+      if (r.length < 8 || !/[.!?]$/.test(r) || r.split(/\s+/).length < 3) return false;
+      const rLower = r.toLowerCase();
+      const obsLower = String(obs || "").trim().toLowerCase();
+
+      if (call?.name === "calc") {
+        if (obsLower.startsWith("calc error:")) return false;
+        const cleanNeedle = obsLower.replace(/\.$/, "");
+        const tokens = rLower.split(/[^a-z0-9.-]+/).filter(Boolean);
+        return tokens.some((tok) => tok.replace(/\.$/, "") === cleanNeedle);
+      }
+      if (call?.name === "time") {
+        if (!obsLower || obsLower === "unknown time") return false;
+        const timePart = obsLower.split(",")[0].trim();
+        return Boolean(timePart) && rLower.includes(timePart);
+      }
+      if (call?.name === "search") {
+        if (
+          obsLower.startsWith("search error:") ||
+          obsLower.startsWith("no wikipedia results") ||
+          obsLower.startsWith("empty search query")
+        ) {
+          return false;
+        }
+        const obsWords = obsLower.split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+        if (obsWords.length === 0) return rLower.includes(obsLower);
+        const matched = obsWords.filter((w) => rLower.includes(w)).length;
+        return matched >= 2 && matched * 2 >= Math.min(obsWords.length, 6);
+      }
+      return false;
+    }
+
+    async function wikiSearch(query) {
+      const q = String(query || "").trim();
+      if (!q) return "empty search query.";
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=1&format=json&origin=*`;
+      const sResp = await fetch(searchUrl);
+      if (!sResp.ok) throw new Error(`HTTP ${sResp.status}`);
+      const sData = await sResp.json();
+      const hit = sData?.query?.search?.[0];
+      if (!hit) return `no wikipedia results found for "${q}".`;
+
+      const title = hit.title;
+      const sumUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=2&titles=${encodeURIComponent(title)}&format=json&origin=*`;
+      const eResp = await fetch(sumUrl);
+      if (!eResp.ok) throw new Error(`HTTP ${eResp.status}`);
+      const eData = await eResp.json();
+      const pages = eData?.query?.pages || {};
+      const page = Object.values(pages)[0];
+      const extract = (page?.extract || hit.snippet || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+      return trimToSentence((extract || title).toLowerCase(), 240);
+    }
+
+    async function executeTool(name, arg) {
+      if (name === "calc") {
+        try {
+          return safeEvalMath(arg);
+        } catch (err) {
+          return `calc error: ${err.message}`;
+        }
+      }
+      if (name === "time") {
+        const now = new Date();
+        return now.toLocaleString(undefined, {
+          weekday: "long",
+          hour: "numeric",
+          minute: "2-digit",
+          month: "short",
+          day: "numeric",
+        }).toLowerCase();
+      }
+      if (name === "search") {
+        try {
+          return await wikiSearch(arg);
+        } catch (err) {
+          return `search error: ${err.message}`;
+        }
+      }
+      return `unknown tool "${name}"`;
+    }
+
+    function parseToolCall(text) {
+      const mSearch = text.match(/\(search:\s*([^)\n]+)\)/i);
+      if (mSearch) return { name: "search", arg: mSearch[1].trim(), raw: mSearch[0] };
+      const mCalc = text.match(/\(calc:\s*([^)\n]+)\)/i);
+      if (mCalc) return { name: "calc", arg: mCalc[1].trim(), raw: mCalc[0] };
+      const mTime = text.match(/\(time\)/i);
+      if (mTime) return { name: "time", arg: "", raw: mTime[0] };
+      return null;
+    }
+
+    function parseUserSlashCommand(text) {
+      const t = text.trim();
+      if (t.toLowerCase().startsWith("/search ")) return { name: "search", arg: t.slice(8).trim() };
+      if (t.toLowerCase().startsWith("/calc ")) return { name: "calc", arg: t.slice(6).trim() };
+      if (t.toLowerCase() === "/time") return { name: "time", arg: "" };
+      if (t.toLowerCase() === "/help") return { name: "help", arg: "" };
+      return null;
+    }
+
+    let pendingToolState = null;
+
+    function runGeneration(prompt, metaOverride = null) {
+      const temperature = parseFloat(tempRange.value);
+      const topP = parseFloat(topPRange.value);
+      const maxChars = parseInt(maxCharsRange.value, 10);
+      const targetSentences = parseInt(sentencesRange.value, 10);
+
+      const thinkingEl = appendMessage("bot", "Thinking...");
+      thinkingEl.classList.add("thinking");
+
+      if (worker) {
+        workerBusy = true;
+        sendBtn.disabled = true;
+        chatInput.disabled = true;
+        worker.postMessage({
+          type: "chat",
+          prompt,
+          maxChars,
+          temperature,
+          topP,
+          targetSentences,
+        });
+        return;
+      }
+
+      const t0 = performance.now();
+      const reply = fallbackEngine.generateReply(model, prompt, maxChars, temperature, topP, targetSentences) || "(empty output)";
+      const elapsed = performance.now() - t0;
+      thinkingEl.remove();
+      finishBotTurn(reply, elapsed, metaOverride);
+    }
+
+    async function finishBotTurn(reply, elapsed) {
+      if (toolMode.value === "auto" && pendingToolState && !pendingToolState.ranTool) {
+        const call = parseToolCall(reply);
+        if (call) {
+          pendingToolState.ranTool = true;
+          appendMessage("tool", `Executing ${call.name}${call.arg ? `("${call.arg}")` : "()"}...`);
+          const obs = await executeTool(call.name, call.arg);
+          const toolMsgs = messagesEl.querySelectorAll(".msg.tool .msg-bubble");
+          if (toolMsgs.length > 0) {
+            toolMsgs[toolMsgs.length - 1].textContent = `${call.name}${call.arg ? `("${call.arg}")` : "()"} -> ${obs}`;
+          }
+          pendingToolState.call = call;
+          pendingToolState.obs = obs;
+          const followPrompt = `${pendingToolState.basePrompt}${call.raw}\nobs: ${obs}\na: `;
+          runGeneration(followPrompt);
+          return;
+        }
+      }
+
+      let finalReply = reply;
+      if (pendingToolState && pendingToolState.ranTool && pendingToolState.call) {
+        if (replyUsesToolData(pendingToolState.call, pendingToolState.obs, reply)) {
+          finalReply = ensureSentenceEnd(capitalizeSentences(reply));
+        } else {
+          finalReply = formatToolSentence(pendingToolState.call, pendingToolState.obs);
+        }
+      }
+
+      pendingToolState = null;
+      history.push({ role: "bot", text: finalReply });
+      const cps = elapsed > 0 ? (finalReply.length / (elapsed / 1000)).toFixed(0) : "0";
+      appendMessage("bot", finalReply, `${elapsed.toFixed(1)} ms · ${cps} chars/s`);
+      chatInput.focus();
     }
 
     function buildPrompt(userText) {
@@ -947,10 +1273,7 @@
         if (thinking) thinking.remove();
 
         const reply = msg.reply || "(empty output)";
-        history.push({ role: "bot", text: reply });
-        const cps = msg.elapsed > 0 ? (reply.length / (msg.elapsed / 1000)).toFixed(0) : "0";
-        appendMessage("bot", reply, `${msg.elapsed.toFixed(1)} ms · ${cps} chars/s`);
-        chatInput.focus();
+        finishBotTurn(reply, msg.elapsed);
         return;
       }
       if (msg.type === "error") {
@@ -964,48 +1287,42 @@
       }
     }
 
-    function sendMessage() {
+    async function sendMessage() {
       if (!model || workerBusy) return;
       const text = chatInput.value.trim();
       if (!text) return;
 
-      const prompt = buildPrompt(text);
       history.push({ role: "user", text });
       appendMessage("user", text);
 
       chatInput.value = "";
       chatInput.style.height = "auto";
 
-      const temperature = parseFloat(tempRange.value);
-      const topP = parseFloat(topPRange.value);
-      const maxChars = parseInt(maxCharsRange.value, 10);
-      const targetSentences = parseInt(sentencesRange.value, 10);
-
-      const thinkingEl = appendMessage("bot", "Thinking...");
-      thinkingEl.classList.add("thinking");
-
-      if (worker) {
-        workerBusy = true;
-        sendBtn.disabled = true;
-        chatInput.disabled = true;
-        worker.postMessage({
-          type: "chat",
-          prompt,
-          maxChars,
-          temperature,
-          topP,
-          targetSentences,
-        });
+      // Direct slash commands (/search, /calc, /time, /help) work immediately
+      const slash = parseUserSlashCommand(text);
+      if (slash) {
+        if (slash.name === "help") {
+          appendMessage("tool", "Commands: /search <query> | /calc <expr> | /time | or ask naturally for (search: ...) / (calc: ...) / (time).");
+          return;
+        }
+        const toolWrap = appendMessage("tool", `Executing ${slash.name}${slash.arg ? `("${slash.arg}")` : "()"}...`);
+        const obs = await executeTool(slash.name, slash.arg);
+        toolWrap.querySelector(".msg-bubble").textContent = `${slash.name}${slash.arg ? `("${slash.arg}")` : "()"} -> ${obs}`;
+        const callTag = slash.name === "time" ? "(time)" : `(${slash.name}: ${slash.arg})`;
+        const prompt = `q: ${text}\na: ${callTag}\nobs: ${obs}\na: `;
+        pendingToolState = {
+          basePrompt: prompt,
+          ranTool: true,
+          call: { name: slash.name, arg: slash.arg, raw: callTag },
+          obs,
+        };
+        runGeneration(prompt);
         return;
       }
 
-      const t0 = performance.now();
-      const reply = fallbackEngine.generateReply(model, prompt, maxChars, temperature, topP, targetSentences) || "(empty output)";
-      const elapsed = performance.now() - t0;
-      thinkingEl.remove();
-      history.push({ role: "bot", text: reply });
-      const cps = elapsed > 0 ? (reply.length / (elapsed / 1000)).toFixed(0) : "0";
-      appendMessage("bot", reply, `${elapsed.toFixed(1)} ms · ${cps} chars/s`);
+      const prompt = buildPrompt(text);
+      pendingToolState = { basePrompt: prompt, ranTool: false };
+      runGeneration(prompt);
     }
 
     async function loadFile(file) {
