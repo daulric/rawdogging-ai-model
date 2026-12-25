@@ -53,3 +53,6 @@ ive realized that the loss of a model is initially set to y = ln(x), which means
 ln(36) = 3.583
 
 the initial loss produced is 3.583 before back propagation works and back propagration will adjust the weights using the optimizers, which will lead to a gradient decent, which decrease or increase the loss rate. (i may be wrong but im still learning)
+
+##### transformers
+transformers in ai are just a mini neural network. so imagine connecting transformers, you are just connecting one neural network to another. thats just it
