@@ -45,3 +45,11 @@ btw what gpu does is its using thousands of small cores to break large tasks int
 while cpu execute tasks one after the other in a fast loop.
 
 the difference is that its better to use the gpu to train ai model because it doesnt have to wait for the proccessing unit to finish a task to start another one. (i may be wrong but whatever)
+
+##### math logic
+
+ive realized that the loss of a model is initially set to y = ln(x), which means whatever is the total amount of neurons in the output layer, for example there are 36 neurons in the output layer;
+
+ln(36) = 3.583
+
+the initial loss produced is 3.583 before back propagation works and back propagration will adjust the weights using the optimizers, which will lead to a gradient decent, which decrease or increase the loss rate. (i may be wrong but im still learning)
