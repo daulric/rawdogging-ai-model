@@ -5,8 +5,9 @@ pub mod train;
 pub mod vocab;
 
 pub use export::{
-    export_gpt_weights, SerializedAttention, SerializedFeedForward, SerializedGptConfig,
-    SerializedGptModel, SerializedLinear, SerializedRmsNorm, SerializedTransformerBlock,
+    export_gpt_weights, import_gpt_weights, SerializedAttention, SerializedFeedForward,
+    SerializedGptConfig, SerializedGptModel, SerializedLinear, SerializedRmsNorm,
+    SerializedTransformerBlock,
 };
 pub use model::{sample, sample_top_p, GptConfig, GptModel};
 pub use optimizer::GptOptimizer;

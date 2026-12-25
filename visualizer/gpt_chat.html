@@ -1,0 +1,1107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPT Local Chat</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --user-bg: #0369a1;
+      --bot-bg: #0b1220;
+      --ok: #34d399;
+      --error: #f87171;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 1.5rem 1rem 2rem;
+    }
+
+    .container {
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    header h1 {
+      margin: 0 0 0.35rem;
+      font-size: 1.7rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.15rem;
+    }
+
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+      background: var(--surface-alt);
+    }
+
+    .dropzone:hover,
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .dropzone input[type="file"] {
+      display: none;
+    }
+
+    .dropzone-title {
+      font-weight: 600;
+      margin-bottom: 0.2rem;
+    }
+
+    .dropzone-hint {
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .status {
+      margin-top: 0.7rem;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    .status.ok {
+      color: var(--ok);
+    }
+
+    .status.error {
+      color: var(--error);
+    }
+
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+      gap: 0.6rem;
+      margin-top: 0.85rem;
+    }
+
+    .meta-item {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.5rem 0.7rem;
+    }
+
+    .meta-label {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .meta-value {
+      font-size: 0.98rem;
+      font-weight: 600;
+      margin-top: 0.12rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .chat-card {
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .chat-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+
+    .chat-title {
+      font-size: 0.95rem;
+      font-weight: 600;
+    }
+
+    .chat-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .select-mode {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.36rem 0.6rem;
+      font-size: 0.82rem;
+      outline: none;
+    }
+
+    .messages {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      height: 360px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .empty-chat {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.9rem;
+      max-width: 420px;
+      line-height: 1.5;
+    }
+
+    .msg {
+      display: flex;
+      flex-direction: column;
+      max-width: 82%;
+      gap: 0.2rem;
+    }
+
+    .msg.user {
+      align-self: flex-end;
+      align-items: flex-end;
+    }
+
+    .msg.bot {
+      align-self: flex-start;
+      align-items: flex-start;
+    }
+
+    .msg-role {
+      font-size: 0.72rem;
+      color: var(--muted);
+      padding: 0 0.25rem;
+    }
+
+    .msg-bubble {
+      padding: 0.65rem 0.9rem;
+      border-radius: 12px;
+      font-size: 0.95rem;
+      line-height: 1.48;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border: 1px solid var(--border);
+    }
+
+    .msg.user .msg-bubble {
+      background: var(--user-bg);
+      border-color: rgba(56, 189, 248, 0.4);
+      color: #f8fafc;
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg.bot .msg-bubble {
+      background: var(--surface);
+      color: var(--text);
+      border-bottom-left-radius: 4px;
+    }
+
+    .msg-meta {
+      font-size: 0.72rem;
+      color: var(--muted);
+      padding: 0 0.25rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 0.6rem;
+      align-items: flex-end;
+    }
+
+    .chat-input {
+      flex: 1;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.7rem 0.9rem;
+      font-family: inherit;
+      font-size: 0.95rem;
+      line-height: 1.4;
+      resize: none;
+      min-height: 44px;
+      max-height: 140px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    .chat-input:focus {
+      border-color: var(--accent);
+    }
+
+    .chat-input:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    button.btn {
+      appearance: none;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.52rem 0.95rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    button.btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    button.btn.primary {
+      background: var(--accent);
+      color: #0b1220;
+      border-color: var(--accent);
+      height: 44px;
+      padding: 0 1.2rem;
+    }
+
+    button.btn.primary:hover:not(:disabled) {
+      filter: brightness(1.08);
+      background: var(--accent);
+    }
+
+    button.btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 0.9rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .control label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 0.3rem;
+    }
+
+    .control input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>GPT Local Chat</h1>
+      <p class="subtitle">
+        Upload <code>out/gpt_weights.json</code> and chat with your from-scratch Rust Transformer locally in the browser.
+      </p>
+    </header>
+
+    <section class="card">
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" accept=".json,application/json" />
+        <div class="dropzone-title">Drop <code>gpt_weights.json</code> here, or click to upload</div>
+        <div class="dropzone-hint">Runs 100% locally in a background Web Worker — nothing leaves your machine.</div>
+      </div>
+      <div class="status" id="status">No weights loaded yet.</div>
+      <div class="meta-grid" id="metaGrid" hidden></div>
+    </section>
+
+    <section class="card chat-card">
+      <div class="chat-header">
+        <span class="chat-title">Conversation</span>
+        <div class="chat-header-actions">
+          <select class="select-mode" id="promptMode" title="How your message is fed into the model">
+            <option value="continue">Prompt: Direct Continuation</option>
+            <option value="dialogue">Prompt: Dialogue (Q/A)</option>
+          </select>
+          <button class="btn" id="clearBtn" disabled>Clear</button>
+        </div>
+      </div>
+
+      <div class="messages" id="messages">
+        <div class="empty-chat" id="emptyChat">
+          Upload <code>gpt_weights.json</code> above, then type a message or sentence starter below to get a response.
+        </div>
+      </div>
+
+      <div class="input-row">
+        <textarea
+          class="chat-input"
+          id="chatInput"
+          rows="1"
+          placeholder="Upload gpt_weights.json first, then type a message (Enter to send)..."
+          disabled
+          spellcheck="false"
+        ></textarea>
+        <button class="btn primary" id="sendBtn" disabled>Send</button>
+      </div>
+
+      <div class="controls">
+        <div class="control">
+          <label for="tempRange"><span>Temperature</span><span id="tempVal">0.70</span></label>
+          <input type="range" id="tempRange" min="0.1" max="1.5" step="0.05" value="0.7" />
+        </div>
+        <div class="control">
+          <label for="topPRange"><span>Top-p</span><span id="topPVal">0.90</span></label>
+          <input type="range" id="topPRange" min="0.2" max="1.0" step="0.05" value="0.9" />
+        </div>
+        <div class="control">
+          <label for="maxCharsRange"><span>Max Reply Chars</span><span id="maxCharsVal">140</span></label>
+          <input type="range" id="maxCharsRange" min="40" max="300" step="10" value="140" />
+        </div>
+        <div class="control">
+          <label for="sentencesRange"><span>Target Sentences</span><span id="sentencesVal">2</span></label>
+          <input type="range" id="sentencesRange" min="1" max="5" step="1" value="2" />
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let model = null;
+    let worker = null;
+    let workerBusy = false;
+    let history = [];
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("fileInput");
+    const statusEl = document.getElementById("status");
+    const metaGrid = document.getElementById("metaGrid");
+    const messagesEl = document.getElementById("messages");
+    const emptyChatEl = document.getElementById("emptyChat");
+    const chatInput = document.getElementById("chatInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const clearBtn = document.getElementById("clearBtn");
+    const promptMode = document.getElementById("promptMode");
+    const tempRange = document.getElementById("tempRange");
+    const tempVal = document.getElementById("tempVal");
+    const topPRange = document.getElementById("topPRange");
+    const topPVal = document.getElementById("topPVal");
+    const maxCharsRange = document.getElementById("maxCharsRange");
+    const maxCharsVal = document.getElementById("maxCharsVal");
+    const sentencesRange = document.getElementById("sentencesRange");
+    const sentencesVal = document.getElementById("sentencesVal");
+
+    function createGptChatEngine() {
+      function toF32(arr) {
+        return Float32Array.from(arr);
+      }
+
+      function parseLinear(l) {
+        const inF = l.in_features;
+        const outF = l.out_features;
+        const src = l.weights;
+        const weightsT = new Float32Array(outF * inF);
+        for (let i = 0; i < inF; i++) {
+          const srcRow = i * outF;
+          for (let o = 0; o < outF; o++) {
+            weightsT[o * inF + i] = src[srcRow + o];
+          }
+        }
+        return {
+          inFeatures: inF,
+          outFeatures: outF,
+          weightsT,
+          biases: toF32(l.biases),
+        };
+      }
+
+      function parseNorm(n) {
+        return {
+          dim: n.dim,
+          eps: n.eps,
+          scale: toF32(n.scale),
+        };
+      }
+
+      function loadModelFromJson(raw) {
+        if (!raw || !raw.config || !Array.isArray(raw.vocab) || !Array.isArray(raw.blocks)) {
+          throw new Error("Invalid gpt_weights.json schema (missing config, vocab, or blocks).");
+        }
+        const cfg = raw.config;
+        const vocab = raw.vocab;
+        const charToId = new Map();
+        vocab.forEach((ch, idx) => charToId.set(ch, idx));
+        const fallbackId = charToId.has(" ") ? charToId.get(" ") : 0;
+
+        const blocks = raw.blocks.map((b) => ({
+          norm1: parseNorm(b.norm1),
+          attn: {
+            qProj: parseLinear(b.attn.q_proj),
+            kProj: parseLinear(b.attn.k_proj),
+            vProj: parseLinear(b.attn.v_proj),
+            outProj: parseLinear(b.attn.out_proj),
+          },
+          norm2: parseNorm(b.norm2),
+          ffn: {
+            fc1: parseLinear(b.ffn.fc1),
+            fc2: parseLinear(b.ffn.fc2),
+          },
+        }));
+
+        const headDim = cfg.d_model / cfg.n_heads;
+        if (!Number.isInteger(headDim) || headDim <= 0) {
+          throw new Error("d_model must be divisible by n_heads.");
+        }
+
+        const d = cfg.d_model;
+        const parsed = {
+          cfg,
+          headDim,
+          attnScale: 1.0 / Math.sqrt(headDim),
+          vocab,
+          charToId,
+          fallbackId,
+          tokenEmbedding: toF32(raw.token_embedding),
+          posEmbedding: toF32(raw.pos_embedding),
+          blocks,
+          finalNorm: parseNorm(raw.final_norm),
+          lmHead: parseLinear(raw.lm_head),
+          scratch: {
+            h: new Float32Array(d),
+            n1: new Float32Array(d),
+            q: new Float32Array(d),
+            k: new Float32Array(d),
+            v: new Float32Array(d),
+            concat: new Float32Array(d),
+            attnOut: new Float32Array(d),
+            n2: new Float32Array(d),
+            ffnH: new Float32Array(cfg.d_ff),
+            ffnOut: new Float32Array(d),
+            logits: new Float32Array(cfg.vocab_size),
+            probs: new Float32Array(cfg.vocab_size),
+            scores: new Float32Array(cfg.context),
+          },
+        };
+
+        let paramCount =
+          parsed.tokenEmbedding.length +
+          parsed.posEmbedding.length +
+          parsed.finalNorm.scale.length +
+          parsed.lmHead.weightsT.length +
+          parsed.lmHead.biases.length;
+
+        for (const b of parsed.blocks) {
+          paramCount += b.norm1.scale.length + b.norm2.scale.length;
+          for (const l of [b.attn.qProj, b.attn.kProj, b.attn.vProj, b.attn.outProj, b.ffn.fc1, b.ffn.fc2]) {
+            paramCount += l.weightsT.length + l.biases.length;
+          }
+        }
+        parsed.paramCount = paramCount;
+        return parsed;
+      }
+
+      function encodeText(m, text) {
+        const normalized = text.replace(/\r\n/g, "\n").toLowerCase();
+        const ids = [];
+        for (const ch of normalized) {
+          ids.push(m.charToId.has(ch) ? m.charToId.get(ch) : m.fallbackId);
+        }
+        return ids;
+      }
+
+      function matVec(layer, x, out) {
+        const inF = layer.inFeatures;
+        const outF = layer.outFeatures;
+        const w = layer.weightsT;
+        const b = layer.biases;
+        const limit = inF & ~3;
+
+        for (let o = 0; o < outF; o++) {
+          const wOff = o * inF;
+          let acc0 = b[o];
+          let acc1 = 0;
+          let acc2 = 0;
+          let acc3 = 0;
+          let i = 0;
+          for (; i < limit; i += 4) {
+            acc0 += w[wOff + i] * x[i];
+            acc1 += w[wOff + i + 1] * x[i + 1];
+            acc2 += w[wOff + i + 2] * x[i + 2];
+            acc3 += w[wOff + i + 3] * x[i + 3];
+          }
+          let acc = (acc0 + acc1) + (acc2 + acc3);
+          for (; i < inF; i++) {
+            acc += w[wOff + i] * x[i];
+          }
+          out[o] = acc;
+        }
+      }
+
+      function rmsNormVec(norm, x, out) {
+        const dim = norm.dim;
+        const scale = norm.scale;
+        let meanSq = 0;
+        for (let d = 0; d < dim; d++) {
+          const v = x[d];
+          meanSq += v * v;
+        }
+        const invRms = 1.0 / Math.sqrt(meanSq / dim + norm.eps);
+        for (let d = 0; d < dim; d++) {
+          out[d] = x[d] * invRms * scale[d];
+        }
+      }
+
+      function geluInPlace(x, len) {
+        for (let i = 0; i < len; i++) {
+          const v = x[i];
+          const c = 0.7978845608 * (v + 0.044715 * v * v * v);
+          const clamped = c > 15 ? 15 : c < -15 ? -15 : c;
+          x[i] = 0.5 * v * (1.0 + Math.tanh(clamped));
+        }
+      }
+
+      function forwardOneTokenFlat(m, tokenId, pos, kCaches, vCaches, computeLogits, outLogits) {
+        const s = m.scratch;
+        const dModel = m.cfg.d_model;
+        const nHeads = m.cfg.n_heads;
+        const headDim = m.headDim;
+        const scale = m.attnScale;
+        const h = s.h;
+        const tokOff = tokenId * dModel;
+        const posOff = pos * dModel;
+
+        for (let d = 0; d < dModel; d++) {
+          h[d] = m.tokenEmbedding[tokOff + d] + m.posEmbedding[posOff + d];
+        }
+
+        const seqLen = pos + 1;
+        const scores = s.scores;
+
+        for (let l = 0; l < m.blocks.length; l++) {
+          const block = m.blocks[l];
+          const kCache = kCaches[l];
+          const vCache = vCaches[l];
+
+          rmsNormVec(block.norm1, h, s.n1);
+          matVec(block.attn.qProj, s.n1, s.q);
+          matVec(block.attn.kProj, s.n1, s.k);
+          matVec(block.attn.vProj, s.n1, s.v);
+
+          kCache.set(s.k, posOff);
+          vCache.set(s.v, posOff);
+
+          const q = s.q;
+          const concat = s.concat;
+          concat.fill(0);
+
+          for (let hd = 0; hd < nHeads; hd++) {
+            const hOff = hd * headDim;
+            let maxS = -Infinity;
+            for (let j = 0; j < seqLen; j++) {
+              const kOff = j * dModel + hOff;
+              let dot = 0;
+              for (let d = 0; d < headDim; d++) {
+                dot += q[hOff + d] * kCache[kOff + d];
+              }
+              const sc = dot * scale;
+              scores[j] = sc;
+              if (sc > maxS) maxS = sc;
+            }
+
+            let sumExp = 0;
+            for (let j = 0; j < seqLen; j++) {
+              const e = Math.exp(scores[j] - maxS);
+              scores[j] = e;
+              sumExp += e;
+            }
+            const invSum = sumExp > 0 ? 1.0 / sumExp : 0;
+
+            for (let j = 0; j < seqLen; j++) {
+              const w = scores[j] * invSum;
+              const vOff = j * dModel + hOff;
+              for (let d = 0; d < headDim; d++) {
+                concat[hOff + d] += w * vCache[vOff + d];
+              }
+            }
+          }
+
+          matVec(block.attn.outProj, concat, s.attnOut);
+          for (let d = 0; d < dModel; d++) {
+            h[d] += s.attnOut[d];
+          }
+
+          rmsNormVec(block.norm2, h, s.n2);
+          matVec(block.ffn.fc1, s.n2, s.ffnH);
+          geluInPlace(s.ffnH, m.cfg.d_ff);
+          matVec(block.ffn.fc2, s.ffnH, s.ffnOut);
+          for (let d = 0; d < dModel; d++) {
+            h[d] += s.ffnOut[d];
+          }
+        }
+
+        if (computeLogits) {
+          rmsNormVec(m.finalNorm, h, s.n1);
+          matVec(m.lmHead, s.n1, outLogits);
+        }
+      }
+
+      function softmaxInto(logits, temperature, outProbs) {
+        const t = Math.max(1e-6, temperature);
+        const invT = 1.0 / t;
+        let maxL = -Infinity;
+        for (let i = 0; i < logits.length; i++) {
+          if (logits[i] > maxL) maxL = logits[i];
+        }
+        let sum = 0;
+        for (let i = 0; i < logits.length; i++) {
+          const e = Math.exp((logits[i] - maxL) * invT);
+          outProbs[i] = e;
+          sum += e;
+        }
+        const inv = sum > 0 ? 1.0 / sum : 0;
+        for (let i = 0; i < logits.length; i++) {
+          outProbs[i] *= inv;
+        }
+      }
+
+      function sampleTopP(probs, topP) {
+        const ranked = [];
+        for (let i = 0; i < probs.length; i++) {
+          ranked.push({ id: i, prob: probs[i] });
+        }
+        ranked.sort((a, b) => b.prob - a.prob);
+
+        let cum = 0;
+        let cutoff = ranked.length;
+        for (let i = 0; i < ranked.length; i++) {
+          cum += ranked[i].prob;
+          if (cum >= topP) {
+            cutoff = i + 1;
+            break;
+          }
+        }
+        const kept = ranked.slice(0, Math.max(1, cutoff));
+        let total = 0;
+        for (const item of kept) total += item.prob;
+        let r = Math.random() * total;
+        for (const item of kept) {
+          if (r < item.prob) return item.id;
+          r -= item.prob;
+        }
+        return kept[kept.length - 1].id;
+      }
+
+      function generateReply(m, promptText, maxChars, temperature, topP, targetSentences) {
+        let ids = encodeText(m, promptText);
+        if (ids.length === 0) ids = [m.fallbackId];
+
+        const ctx = m.cfg.context;
+        const winIds = ids.slice(Math.max(0, ids.length - ctx));
+        const kBufs = Array.from({ length: m.blocks.length }, () => new Float32Array(ctx * m.cfg.d_model));
+        const vBufs = Array.from({ length: m.blocks.length }, () => new Float32Array(ctx * m.cfg.d_model));
+        const logits = m.scratch.logits;
+        const probs = m.scratch.probs;
+
+        for (let pos = 0; pos < winIds.length; pos++) {
+          forwardOneTokenFlat(m, winIds[pos], pos, kBufs, vBufs, pos === winIds.length - 1, logits);
+        }
+
+        let reply = "";
+        let sentencesDone = 0;
+        const repPenalty = 1.18;
+
+        for (let i = 0; i < maxChars; i++) {
+          const winStart = Math.max(0, winIds.length - 24);
+          for (let r = winStart; r < winIds.length; r++) {
+            const rid = winIds[r];
+            logits[rid] = logits[rid] > 0 ? logits[rid] / repPenalty : logits[rid] * repPenalty;
+          }
+          if (reply.length >= 8) {
+            const tail = reply.slice(-5);
+            const prevIdx = reply.slice(0, -1).lastIndexOf(tail);
+            if (prevIdx !== -1 && prevIdx + tail.length < reply.length) {
+              const repeatChar = reply[prevIdx + tail.length];
+              const repeatId = m.charToId.get(repeatChar);
+              if (repeatId !== undefined) {
+                logits[repeatId] -= 4.0;
+              }
+            }
+          }
+
+          softmaxInto(logits, temperature, probs);
+          const pick = sampleTopP(probs, topP);
+          const ch = m.vocab[pick] ?? "";
+          if (ch === "\n" && reply.trim().length > 0) {
+            break;
+          }
+          reply += ch;
+          winIds.push(pick);
+
+          if ((ch === "." || ch === "?" || ch === "!") && reply.trim().length > 3) {
+            sentencesDone++;
+            if (sentencesDone >= targetSentences) {
+              break;
+            }
+          }
+
+          if (i + 1 < maxChars) {
+            if (winIds.length <= ctx) {
+              forwardOneTokenFlat(m, pick, winIds.length - 1, kBufs, vBufs, true, logits);
+            } else {
+              winIds.shift();
+              for (let pos = 0; pos < winIds.length; pos++) {
+                forwardOneTokenFlat(m, winIds[pos], pos, kBufs, vBufs, pos === winIds.length - 1, logits);
+              }
+            }
+          }
+        }
+        return reply.trim();
+      }
+
+      return { loadModelFromJson, generateReply };
+    }
+
+    const fallbackEngine = createGptChatEngine();
+
+    function startWorker() {
+      if (worker) {
+        try { worker.terminate(); } catch {}
+        worker = null;
+      }
+      workerBusy = false;
+      if (typeof Worker !== "function" || typeof Blob !== "function" || typeof URL !== "function") {
+        return null;
+      }
+      try {
+        const src = `
+          const engine = (${createGptChatEngine.toString()})();
+          let model = null;
+          self.onmessage = function(e) {
+            const msg = e.data;
+            try {
+              if (msg.type === "load") {
+                const json = JSON.parse(msg.text);
+                model = engine.loadModelFromJson(json);
+                self.postMessage({
+                  type: "loaded",
+                  meta: {
+                    n_layers: model.cfg.n_layers,
+                    d_model: model.cfg.d_model,
+                    n_heads: model.cfg.n_heads,
+                    d_ff: model.cfg.d_ff,
+                    context: model.cfg.context,
+                    vocabLen: model.vocab.length,
+                    paramCount: model.paramCount,
+                  },
+                });
+              } else if (msg.type === "chat") {
+                if (!model) return;
+                const t0 = performance.now();
+                const reply = engine.generateReply(
+                  model,
+                  msg.prompt,
+                  msg.maxChars,
+                  msg.temperature,
+                  msg.topP,
+                  msg.targetSentences
+                );
+                const elapsed = performance.now() - t0;
+                self.postMessage({ type: "chat_result", reply, elapsed });
+              }
+            } catch (err) {
+              self.postMessage({ type: "error", message: err && err.message ? err.message : String(err) });
+            }
+          };
+        `;
+        const blob = new Blob([src], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        URL.revokeObjectURL(url);
+        w.onmessage = handleWorkerMessage;
+        w.onerror = () => {
+          worker = null;
+          workerBusy = false;
+        };
+        worker = w;
+        return w;
+      } catch {
+        return null;
+      }
+    }
+
+    function renderMeta(meta) {
+      const items = [
+        ["Layers", meta.n_layers],
+        ["d_model", meta.d_model],
+        ["Heads", meta.n_heads],
+        ["d_ff", meta.d_ff],
+        ["Context", meta.context],
+        ["Vocab", meta.vocabLen],
+        ["Params", meta.paramCount.toLocaleString()],
+      ];
+      metaGrid.innerHTML = items
+        .map(
+          ([k, v]) =>
+            `<div class="meta-item"><div class="meta-label">${k}</div><div class="meta-value">${v}</div></div>`
+        )
+        .join("");
+      metaGrid.hidden = false;
+    }
+
+    function appendMessage(role, text, metaText = "") {
+      if (emptyChatEl) emptyChatEl.hidden = true;
+      const wrap = document.createElement("div");
+      wrap.className = `msg ${role}`;
+
+      const roleEl = document.createElement("div");
+      roleEl.className = "msg-role";
+      roleEl.textContent = role === "user" ? "You" : "GPT";
+
+      const bubble = document.createElement("div");
+      bubble.className = "msg-bubble";
+      bubble.textContent = text;
+
+      wrap.appendChild(roleEl);
+      wrap.appendChild(bubble);
+
+      if (metaText) {
+        const metaEl = document.createElement("div");
+        metaEl.className = "msg-meta";
+        metaEl.textContent = metaText;
+        wrap.appendChild(metaEl);
+      }
+
+      messagesEl.appendChild(wrap);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      return wrap;
+    }
+
+    function buildPrompt(userText) {
+      if (promptMode.value === "dialogue") {
+        const recent = history.slice(-4);
+        const lines = recent.map((m) => `${m.role === "user" ? "q" : "a"}: ${m.text}`);
+        lines.push(`q: ${userText}`);
+        lines.push("a: ");
+        return lines.join("\n");
+      }
+      const trimmed = userText.trim();
+      return /[.!?]$/.test(trimmed) ? `${trimmed} ` : `${trimmed} `;
+    }
+
+    function handleWorkerMessage(e) {
+      const msg = e.data;
+      if (msg.type === "loaded") {
+        workerBusy = false;
+        model = true;
+        statusEl.className = "status ok";
+        statusEl.textContent = `Loaded ${fileInput.dataset.lastName || "weights"} successfully (Web Worker active).`;
+        renderMeta(msg.meta);
+        chatInput.disabled = false;
+        chatInput.placeholder = "Type a message and press Enter...";
+        sendBtn.disabled = false;
+        clearBtn.disabled = false;
+        chatInput.focus();
+        return;
+      }
+      if (msg.type === "chat_result") {
+        workerBusy = false;
+        sendBtn.disabled = false;
+        chatInput.disabled = false;
+        const thinking = messagesEl.querySelector(".msg.thinking");
+        if (thinking) thinking.remove();
+
+        const reply = msg.reply || "(empty output)";
+        history.push({ role: "bot", text: reply });
+        const cps = msg.elapsed > 0 ? (reply.length / (msg.elapsed / 1000)).toFixed(0) : "0";
+        appendMessage("bot", reply, `${msg.elapsed.toFixed(1)} ms · ${cps} chars/s`);
+        chatInput.focus();
+        return;
+      }
+      if (msg.type === "error") {
+        workerBusy = false;
+        sendBtn.disabled = false;
+        chatInput.disabled = false;
+        const thinking = messagesEl.querySelector(".msg.thinking");
+        if (thinking) thinking.remove();
+        statusEl.className = "status error";
+        statusEl.textContent = `Error: ${msg.message}`;
+      }
+    }
+
+    function sendMessage() {
+      if (!model || workerBusy) return;
+      const text = chatInput.value.trim();
+      if (!text) return;
+
+      const prompt = buildPrompt(text);
+      history.push({ role: "user", text });
+      appendMessage("user", text);
+
+      chatInput.value = "";
+      chatInput.style.height = "auto";
+
+      const temperature = parseFloat(tempRange.value);
+      const topP = parseFloat(topPRange.value);
+      const maxChars = parseInt(maxCharsRange.value, 10);
+      const targetSentences = parseInt(sentencesRange.value, 10);
+
+      const thinkingEl = appendMessage("bot", "Thinking...");
+      thinkingEl.classList.add("thinking");
+
+      if (worker) {
+        workerBusy = true;
+        sendBtn.disabled = true;
+        chatInput.disabled = true;
+        worker.postMessage({
+          type: "chat",
+          prompt,
+          maxChars,
+          temperature,
+          topP,
+          targetSentences,
+        });
+        return;
+      }
+
+      const t0 = performance.now();
+      const reply = fallbackEngine.generateReply(model, prompt, maxChars, temperature, topP, targetSentences) || "(empty output)";
+      const elapsed = performance.now() - t0;
+      thinkingEl.remove();
+      history.push({ role: "bot", text: reply });
+      const cps = elapsed > 0 ? (reply.length / (elapsed / 1000)).toFixed(0) : "0";
+      appendMessage("bot", reply, `${elapsed.toFixed(1)} ms · ${cps} chars/s`);
+    }
+
+    async function loadFile(file) {
+      try {
+        statusEl.className = "status";
+        statusEl.textContent = `Loading ${file.name}...`;
+        fileInput.dataset.lastName = file.name;
+        const text = await file.text();
+
+        const w = startWorker();
+        if (w) {
+          workerBusy = true;
+          w.postMessage({ type: "load", text });
+          return;
+        }
+
+        const json = JSON.parse(text);
+        model = fallbackEngine.loadModelFromJson(json);
+        statusEl.className = "status ok";
+        statusEl.textContent = `Loaded ${file.name} successfully.`;
+        renderMeta({
+          n_layers: model.cfg.n_layers,
+          d_model: model.cfg.d_model,
+          n_heads: model.cfg.n_heads,
+          d_ff: model.cfg.d_ff,
+          context: model.cfg.context,
+          vocabLen: model.vocab.length,
+          paramCount: model.paramCount,
+        });
+        chatInput.disabled = false;
+        chatInput.placeholder = "Type a message and press Enter...";
+        sendBtn.disabled = false;
+        clearBtn.disabled = false;
+        chatInput.focus();
+      } catch (err) {
+        model = null;
+        metaGrid.hidden = true;
+        chatInput.disabled = true;
+        sendBtn.disabled = true;
+        clearBtn.disabled = true;
+        statusEl.className = "status error";
+        statusEl.textContent = `Failed to load weights: ${err.message}`;
+      }
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (file) loadFile(file);
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) loadFile(file);
+    });
+
+    chatInput.addEventListener("input", () => {
+      chatInput.style.height = "auto";
+      chatInput.style.height = `${Math.min(chatInput.scrollHeight, 140)}px`;
+    });
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    sendBtn.addEventListener("click", sendMessage);
+    clearBtn.addEventListener("click", () => {
+      history = [];
+      messagesEl.innerHTML = "";
+      if (emptyChatEl) {
+        emptyChatEl.hidden = false;
+        messagesEl.appendChild(emptyChatEl);
+      }
+      chatInput.focus();
+    });
+
+    tempRange.addEventListener("input", () => {
+      tempVal.textContent = parseFloat(tempRange.value).toFixed(2);
+    });
+    topPRange.addEventListener("input", () => {
+      topPVal.textContent = parseFloat(topPRange.value).toFixed(2);
+    });
+    maxCharsRange.addEventListener("input", () => {
+      maxCharsVal.textContent = maxCharsRange.value;
+    });
+    sentencesRange.addEventListener("input", () => {
+      sentencesVal.textContent = sentencesRange.value;
+    });
+  </script>
+</body>
+</html>

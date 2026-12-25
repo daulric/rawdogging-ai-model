@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let model_cfg = GptConfig {
         vocab_size: vocab.len(),
-        context: 64,
+        context: 128,
         d_model: 128,
         n_heads: 8,
         n_layers: 4,

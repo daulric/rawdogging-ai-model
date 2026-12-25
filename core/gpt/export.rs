@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::core::gpt::model::GptModel;
+use crate::core::gpt::model::{GptConfig, GptModel};
 use crate::core::gpt::vocab::Vocab;
 use crate::core::layers::linear::Linear;
 use crate::core::transformer::RmsNorm;
@@ -127,13 +127,75 @@ pub fn export_gpt_weights(model: &GptModel, vocab: &Vocab) -> SerializedGptModel
     }
 }
 
+fn deserialize_linear(dst: &mut Linear, src: &SerializedLinear) -> Result<(), &'static str> {
+    if dst.in_features != src.in_features
+        || dst.out_features != src.out_features
+        || dst.weights.len() != src.weights.len()
+        || dst.biases.len() != src.biases.len()
+    {
+        return Err("SerializedLinear shape mismatch");
+    }
+    dst.weights.copy_from_slice(&src.weights);
+    dst.biases.copy_from_slice(&src.biases);
+    Ok(())
+}
+
+fn deserialize_norm(dst: &mut RmsNorm, src: &SerializedRmsNorm) -> Result<(), &'static str> {
+    if dst.dim != src.dim || dst.scale.len() != src.scale.len() {
+        return Err("SerializedRmsNorm shape mismatch");
+    }
+    dst.scale.copy_from_slice(&src.scale);
+    Ok(())
+}
+
+pub fn import_gpt_weights(serialized: &SerializedGptModel) -> Result<(GptModel, Vocab), &'static str> {
+    let cfg = GptConfig {
+        vocab_size: serialized.config.vocab_size,
+        context: serialized.config.context,
+        d_model: serialized.config.d_model,
+        n_heads: serialized.config.n_heads,
+        n_layers: serialized.config.n_layers,
+        d_ff: serialized.config.d_ff,
+        eps: serialized.config.eps,
+    };
+    if serialized.vocab.len() != cfg.vocab_size {
+        return Err("SerializedGptModel vocab length mismatch");
+    }
+    let mut model = GptModel::new(&cfg)?;
+    if model.token_embedding.len() != serialized.token_embedding.len()
+        || model.pos_embedding.len() != serialized.pos_embedding.len()
+        || model.transformer.blocks.len() != serialized.blocks.len()
+    {
+        return Err("SerializedGptModel buffer size mismatch");
+    }
+
+    model.token_embedding.copy_from_slice(&serialized.token_embedding);
+    model.pos_embedding.copy_from_slice(&serialized.pos_embedding);
+
+    for (block, sb) in model.transformer.blocks.iter_mut().zip(&serialized.blocks) {
+        deserialize_norm(&mut block.norm1, &sb.norm1)?;
+        deserialize_linear(&mut block.attn.q_proj, &sb.attn.q_proj)?;
+        deserialize_linear(&mut block.attn.k_proj, &sb.attn.k_proj)?;
+        deserialize_linear(&mut block.attn.v_proj, &sb.attn.v_proj)?;
+        deserialize_linear(&mut block.attn.out_proj, &sb.attn.out_proj)?;
+        deserialize_norm(&mut block.norm2, &sb.norm2)?;
+        deserialize_linear(&mut block.ffn.fc1, &sb.ffn.fc1)?;
+        deserialize_linear(&mut block.ffn.fc2, &sb.ffn.fc2)?;
+    }
+
+    deserialize_norm(&mut model.transformer.final_norm, &serialized.final_norm)?;
+    deserialize_linear(&mut model.lm_head, &serialized.lm_head)?;
+
+    let vocab = Vocab::from_chars(serialized.vocab.clone());
+    Ok((model, vocab))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::gpt::model::GptConfig;
 
     #[test]
-    fn export_gpt_weights_serializes_full_architecture() {
+    fn export_and_import_gpt_weights_round_trip() {
         let vocab = Vocab::from_text("hello world.");
         let cfg = GptConfig {
             vocab_size: vocab.len(),
@@ -148,9 +210,22 @@ mod tests {
         let exported = export_gpt_weights(&model, &vocab);
         let json = serde_json::to_string(&exported).unwrap();
         let decoded: SerializedGptModel = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.blocks.len(), 2);
-        assert_eq!(decoded.vocab.len(), vocab.len());
-        assert_eq!(decoded.config.n_layers, 2);
-        assert_eq!(decoded.lm_head.out_features, vocab.len());
+        let (restored, restored_vocab) = import_gpt_weights(&decoded).unwrap();
+        assert_eq!(restored_vocab.chars, vocab.chars);
+        for (&a, &b) in restored.token_embedding.iter().zip(&model.token_embedding) {
+            assert!((a - b).abs() < 1e-15);
+        }
+        for (&a, &b) in restored.lm_head.weights.iter().zip(&model.lm_head.weights) {
+            assert!((a - b).abs() < 1e-15);
+        }
+        for (&a, &b) in restored.transformer.blocks[0]
+            .attn
+            .q_proj
+            .weights
+            .iter()
+            .zip(&model.transformer.blocks[0].attn.q_proj.weights)
+        {
+            assert!((a - b).abs() < 1e-15);
+        }
     }
 }

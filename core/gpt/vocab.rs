@@ -22,6 +22,17 @@ impl Vocab {
         }
     }
 
+    pub fn from_chars(chars: Vec<char>) -> Self {
+        let char_to_id: HashMap<char, usize> =
+            chars.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+        let fallback_id = char_to_id.get(&' ').copied().unwrap_or(0);
+        Self {
+            chars,
+            char_to_id,
+            fallback_id,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.chars.len()
     }
