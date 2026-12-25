@@ -23,8 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let train_cfg = GptTrainConfig {
         epochs: 100,
-        steps_per_epoch: 80,
-        batch_size: 8,
+        steps_per_epoch: 40,
+        batch_size: 4,
         lr_max: 1e-3,
         lr_min: 1e-4,
         use_gpu: true,

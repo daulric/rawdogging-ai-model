@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use rand::Rng;
 
 use crate::aggregation::get_data_set::save_to_file;
@@ -22,7 +23,7 @@ pub struct GptTrainConfig {
 
 impl Default for GptTrainConfig {
     fn default() -> Self {
-        Self {
+        return Self {
             epochs: 60,
             steps_per_epoch: 40,
             batch_size: 8,
@@ -37,19 +38,15 @@ impl Default for GptTrainConfig {
     }
 }
 
-pub fn cosine_lr(
-    step: usize,
-    total_steps: usize,
-    warmup_steps: usize,
-    lr_max: f64,
-    lr_min: f64,
-) -> f64 {
+pub fn cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, lr_max: f64, lr_min: f64) -> f64 {
     if step < warmup_steps && warmup_steps > 0 {
         return lr_max * ((step + 1) as f64 / warmup_steps as f64);
     }
+
     let decay_steps = total_steps.saturating_sub(warmup_steps).max(1);
     let progress = ((step.saturating_sub(warmup_steps)) as f64 / decay_steps as f64).min(1.0);
-    lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos())
+    
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos())
 }
 
 fn split_train_val(tokens: &[usize], context: usize) -> (&[usize], Option<&[usize]>) {
@@ -95,23 +92,15 @@ fn save_checkpoint(model: &GptModel, vocab: &Vocab, epoch: usize) {
     }
 }
 
-pub fn train_gpt(
-    model: &mut GptModel,
-    tokens: &[usize],
-    cfg: &GptTrainConfig,
-) -> Result<(), &'static str> {
-    train_gpt_with_checkpoints(model, tokens, cfg, None)
+pub fn train_gpt(model: &mut GptModel, tokens: &[usize], cfg: &GptTrainConfig) -> Result<(), &'static str> {
+    return train_gpt_with_checkpoints(model, tokens, cfg, None)
 }
 
-pub fn train_gpt_with_checkpoints(
-    model: &mut GptModel,
-    tokens: &[usize],
-    cfg: &GptTrainConfig,
-    vocab: Option<&Vocab>,
-) -> Result<(), &'static str> {
+pub fn train_gpt_with_checkpoints(model: &mut GptModel, tokens: &[usize], cfg: &GptTrainConfig, vocab: Option<&Vocab>) -> Result<(), &'static str> {
     if tokens.len() <= model.context + 1 {
         return Err("training text must contain more characters than the context length");
     }
+
     if cfg.batch_size == 0 || cfg.epochs == 0 || cfg.steps_per_epoch == 0 {
         return Err("epochs, steps_per_epoch, and batch_size must be non-zero");
     }
@@ -147,7 +136,7 @@ pub fn train_gpt_with_checkpoints(
                 let mut epoch_loss = 0.0;
                 let mut lr = cfg.lr_max;
 
-                for _ in 0..cfg.steps_per_epoch {
+                for step_idx in 0..cfg.steps_per_epoch {
                     lr = cosine_lr(global_step, total_steps, warmup_steps, cfg.lr_max, cfg.lr_min);
                     for b in 0..cfg.batch_size {
                         let start = rng.random_range(0..=max_start);
@@ -157,9 +146,23 @@ pub fn train_gpt_with_checkpoints(
                             batch_labels[off + s] = train_tokens[start + s + 1] as u32;
                         }
                     }
-                    epoch_loss += gpu.train_step(&batch_inputs, &batch_labels, lr)?;
+                    let step_loss = gpu.train_step(&batch_inputs, &batch_labels, lr)?;
+                    epoch_loss += step_loss;
                     global_step += 1;
+                    if (step_idx + 1) % 5 == 0 || step_idx + 1 == cfg.steps_per_epoch {
+                        print!(
+                            "\r  epoch {}/{} | step {}/{} | step_loss: {:.4}",
+                            epoch + 1,
+                            cfg.epochs,
+                            step_idx + 1,
+                            cfg.steps_per_epoch,
+                            step_loss
+                        );
+                        let _ = io::stdout().flush();
+                    }
                 }
+                print!("\r");
+                let _ = io::stdout().flush();
 
                 let epoch_num = epoch + 1;
                 let need_eval =

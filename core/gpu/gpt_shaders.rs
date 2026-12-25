@@ -523,13 +523,30 @@ fn attn_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let out_base = seq_base + i * params.d_model + h_off;
-    for (var d = 0u; d < params.head_dim; d = d + 1u) {
-        var acc = 0.0;
-        for (var j = 0u; j < limit; j = j + 1u) {
-            let v_base = seq_base + j * params.d_model + h_off;
-            acc = acc + attn_w_buf[row_base + j] * v_buf[v_base + d];
+    if (params.head_dim <= 64u) {
+        var acc: array<f32, 64>;
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            acc[d] = 0.0;
         }
-        concat_buf[out_base + d] = acc;
+        for (var j = 0u; j < limit; j = j + 1u) {
+            let w = attn_w_buf[row_base + j];
+            let v_base = seq_base + j * params.d_model + h_off;
+            for (var d = 0u; d < params.head_dim; d = d + 1u) {
+                acc[d] = acc[d] + w * v_buf[v_base + d];
+            }
+        }
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            concat_buf[out_base + d] = acc[d];
+        }
+    } else {
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            var acc = 0.0;
+            for (var j = 0u; j < limit; j = j + 1u) {
+                let v_base = seq_base + j * params.d_model + h_off;
+                acc = acc + attn_w_buf[row_base + j] * v_buf[v_base + d];
+            }
+            concat_buf[out_base + d] = acc;
+        }
     }
 }
 "#;
@@ -592,13 +609,30 @@ fn attn_backward_q(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let gq_base = gc_base;
-    for (var d = 0u; d < params.head_dim; d = d + 1u) {
-        var acc = 0.0;
-        for (var j = 0u; j < limit; j = j + 1u) {
-            let k_base = seq_base + j * params.d_model + h_off;
-            acc = acc + grad_scores_buf[row_base + j] * k_buf[k_base + d];
+    if (params.head_dim <= 64u) {
+        var acc: array<f32, 64>;
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            acc[d] = 0.0;
         }
-        grad_q_buf[gq_base + d] = acc;
+        for (var j = 0u; j < limit; j = j + 1u) {
+            let gs = grad_scores_buf[row_base + j];
+            let k_base = seq_base + j * params.d_model + h_off;
+            for (var d = 0u; d < params.head_dim; d = d + 1u) {
+                acc[d] = acc[d] + gs * k_buf[k_base + d];
+            }
+        }
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            grad_q_buf[gq_base + d] = acc[d];
+        }
+    } else {
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            var acc = 0.0;
+            for (var j = 0u; j < limit; j = j + 1u) {
+                let k_base = seq_base + j * params.d_model + h_off;
+                acc = acc + grad_scores_buf[row_base + j] * k_buf[k_base + d];
+            }
+            grad_q_buf[gq_base + d] = acc;
+        }
     }
 }
 "#;
@@ -641,17 +675,40 @@ fn attn_backward_kv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kv_base = seq_base + j * params.d_model + h_off;
     let start_i = select(0u, j, params.causal != 0u);
 
-    for (var d = 0u; d < params.head_dim; d = d + 1u) {
-        var acc_k = 0.0;
-        var acc_v = 0.0;
+    if (params.head_dim <= 64u) {
+        var acc_k: array<f32, 64>;
+        var acc_v: array<f32, 64>;
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            acc_k[d] = 0.0;
+            acc_v[d] = 0.0;
+        }
         for (var i = start_i; i < s; i = i + 1u) {
             let mat_idx = head_base + i * s + j;
+            let gs = grad_scores_buf[mat_idx];
+            let aw = attn_w_buf[mat_idx];
             let q_base = seq_base + i * params.d_model + h_off;
-            acc_k = acc_k + grad_scores_buf[mat_idx] * q_buf[q_base + d];
-            acc_v = acc_v + attn_w_buf[mat_idx] * grad_concat_buf[q_base + d];
+            for (var d = 0u; d < params.head_dim; d = d + 1u) {
+                acc_k[d] = acc_k[d] + gs * q_buf[q_base + d];
+                acc_v[d] = acc_v[d] + aw * grad_concat_buf[q_base + d];
+            }
         }
-        grad_k_buf[kv_base + d] = acc_k;
-        grad_v_buf[kv_base + d] = acc_v;
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            grad_k_buf[kv_base + d] = acc_k[d];
+            grad_v_buf[kv_base + d] = acc_v[d];
+        }
+    } else {
+        for (var d = 0u; d < params.head_dim; d = d + 1u) {
+            var acc_k = 0.0;
+            var acc_v = 0.0;
+            for (var i = start_i; i < s; i = i + 1u) {
+                let mat_idx = head_base + i * s + j;
+                let q_base = seq_base + i * params.d_model + h_off;
+                acc_k = acc_k + grad_scores_buf[mat_idx] * q_buf[q_base + d];
+                acc_v = acc_v + attn_w_buf[mat_idx] * grad_concat_buf[q_base + d];
+            }
+            grad_k_buf[kv_base + d] = acc_k;
+            grad_v_buf[kv_base + d] = acc_v;
+        }
     }
 }
 "#;
