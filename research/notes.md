@@ -1,5 +1,7 @@
-we need to make a Convolutional and Pooling layers which processes the data into width, height and color. what it does is it just glides over the images, picking up 3x3 grid which is color, width and height and it feeds it into the neural network.
+##### talking about the types of layers; this was about convolutional layers for process image data.
+- we need to make a Convolutional and Pooling layers which processes the data into width, height and color. what it does is it just glides over the images, picking up 3x3 grid which is color, width and height and it feeds it into the neural network.
 
+##### research on optimizers and fine tuning gpts and text generation models.
 
 asl traning data from: https://data.mendeley.com/datasets/j4y5w2c8w9/1
 
@@ -34,3 +36,10 @@ sources used to fetch the texts
 - https://huggingface.co/datasets/roskoN/dailydialog/resolve/main/train.zip
 - https://huggingface.co/datasets/yahma/alpaca-cleaned/resolve/main/alpaca_data_cleaned.json
 
+
+##### explaining gpu
+btw what gpu does is its using thousands of small cores to break large tasks into millions of tiny tasks that works simultenously
+
+while cpu execute tasks one after the other in a fast loop.
+
+the difference is that its better to use the gpu to train ai model because it doesnt have to wait for the proccessing unit to finish a task to start another one. (i may be wrong but whatever)
