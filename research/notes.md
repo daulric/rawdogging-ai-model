@@ -18,6 +18,7 @@ https://norvig.com/big.txt
 
 code to extract the text dataset
 
+```
 mkdir -p ~/Downloads/corpus_txt && cd ~/Downloads/corpus_txt && \
 curl -fsSL "https://norvig.com/big.txt" -o big.txt && \
 for id in 84 1342 1661 2701 11 1952 98 2542 174 345; do
@@ -26,8 +27,9 @@ for id in 84 1342 1661 2701 11 1952 98 2542 174 345; do
 done && \
 { for f in *.txt; do [ "$f" = "merged_english.txt" ] && continue; cat "$f"; printf '\n'; done; } > merged_english.txt && \
 ls -lh merged_english.txt && wc -l merged_english.txt
+```
 
-to train the model we need to run 'cargo run --release --bin text_generation' and to fine-tune the model to have a more 1 on 1 dialog, we should have to run 'cargo run --release --bin chat_finetune'
+to train the model we need to run `cargo run --release --bin text_generation` and to fine-tune the model to have a more 1 on 1 dialog, we should have to run `cargo run --release --bin chat_finetune`
 
 sources used to fetch the texts
 - https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2
