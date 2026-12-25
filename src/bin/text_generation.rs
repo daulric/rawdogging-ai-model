@@ -4,14 +4,14 @@ use rawdogging_ai_model::core::gpt::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let raw = get_data_set_txt("./data/text/english_corpus.txt")?;
+    let raw = get_data_set_txt("./data/text/conversational_corpus.txt")?;
     let normalized = raw.replace("\r\n", "\n").to_lowercase();
     let vocab = Vocab::from_text(&normalized);
     let tokens = vocab.encode(&normalized);
 
     let model_cfg = GptConfig {
         vocab_size: vocab.len(),
-        context: 128,
+        context: 256,
         d_model: 128,
         n_heads: 8,
         n_layers: 4,
@@ -23,8 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let train_cfg = GptTrainConfig {
         epochs: 100,
-        steps_per_epoch: 100,
-        batch_size: 16,
+        steps_per_epoch: 80,
+        batch_size: 8,
         lr_max: 1e-3,
         lr_min: 1e-4,
         use_gpu: true,
@@ -55,6 +55,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  -> {}",
             model.generate_top_p(&vocab, seed, 140, 0.7, 0.9, true)?
+        );
+    }
+
+    println!("\nSample conversational replies:");
+    for q in ["hello, how are you?", "what are you doing today?"] {
+        let prompt = format!("q: {}\na: ", q);
+        println!(
+            "  {}",
+            model.generate_top_p(&vocab, &prompt, 140, 0.7, 0.9, true)?
         );
     }
     Ok(())
