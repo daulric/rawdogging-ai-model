@@ -15,6 +15,7 @@ https://www.gutenberg.org/cache/epub
 https://norvig.com/big.txt
 
 code to extract the text dataset
+
 mkdir -p ~/Downloads/corpus_txt && cd ~/Downloads/corpus_txt && \
 curl -fsSL "https://norvig.com/big.txt" -o big.txt && \
 for id in 84 1342 1661 2701 11 1952 98 2542 174 345; do
@@ -25,3 +26,11 @@ done && \
 ls -lh merged_english.txt && wc -l merged_english.txt
 
 to train the model we need to run 'cargo run --release --bin text_generation' and to fine-tune the model to have a more 1 on 1 dialog, we should have to run 'cargo run --release --bin chat_finetune'
+
+sources used to fetch the texts
+- https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2
+- https://huggingface.co/datasets/sh0416/ag_news/resolve/main/train.jsonl
+- https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-valid.txt
+- https://huggingface.co/datasets/roskoN/dailydialog/resolve/main/train.zip
+- https://huggingface.co/datasets/yahma/alpaca-cleaned/resolve/main/alpaca_data_cleaned.json
+
