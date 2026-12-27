@@ -2,7 +2,7 @@ use rand::Rng;
 
 use crate::core::gpt::vocab::Vocab;
 use crate::core::layers::linear::Linear;
-use crate::core::transformer::{Transformer, TransformerConfig};
+use crate::core::transformer::{Transformer, TransformerConfig, TransformerKvCache};
 
 #[derive(Clone, Debug)]
 pub struct GptConfig {
@@ -168,7 +168,8 @@ impl GptModel {
                 x[pos_off + d] = self.token_embedding[tok_off + d] + self.pos_embedding[pos_off + d];
             }
         }
-        x
+
+        return x
     }
 
     pub fn next_logits(&self, context: &[usize]) -> Result<Vec<f64>, &'static str> {
@@ -176,11 +177,40 @@ impl GptModel {
         let token_count = x.len() / self.d_model;
         let h = self.transformer.forward(&x, token_count)?;
         let last = &h[(token_count - 1) * self.d_model..token_count * self.d_model];
-        self.lm_head.forward(last, 1)
+        
+        return self.lm_head.forward(last, 1)
     }
 
-    /// Runs a full causal forward + backward pass and accumulates gradients across all
-    /// positions `0..inputs.len()` (predicting `targets[t]` from `inputs[0..=t]`).
+    pub fn new_kv_cache(&self) -> TransformerKvCache {
+        return TransformerKvCache::new(self.num_layers())
+    }
+
+    /// Incremental single-token forward pass at `pos` using `kv_cache`.
+    pub fn next_logits_cached(&self, token_id: usize, pos: usize, kv_cache: &mut TransformerKvCache) -> Result<Vec<f64>, &'static str> {
+        if token_id >= self.vocab_size {
+            return Err("token_id out of vocabulary bounds");
+        }
+
+        if pos >= self.context {
+            return Err("pos exceeds model context window");
+        }
+
+        if pos != kv_cache.seq_len() {
+            return Err("pos must match kv_cache sequence length");
+        }
+
+        let tok_off = token_id * self.d_model;
+        let pos_off = pos * self.d_model;
+        let mut x_token = vec![0.0; self.d_model];
+        
+        for d in 0..self.d_model {
+            x_token[d] = self.token_embedding[tok_off + d] + self.pos_embedding[pos_off + d];
+        }
+
+        let h = self.transformer.forward_step(&x_token, kv_cache)?;
+        return self.lm_head.forward(&h, 1)
+    }
+
     pub fn accumulate_sequence_grad(&mut self, inputs: &[usize], targets: &[usize]) -> Result<f64, &'static str> {
         let seq_len = inputs.len();
 
@@ -263,6 +293,10 @@ impl GptModel {
     }
 
     pub fn generate_top_p(&self, vocab: &Vocab, seed: &str, max_steps: usize, temperature: f64, top_p: f64, stop_at_sentence: bool) -> Result<String, &'static str> {
+        self.generate_with_sampling(vocab, seed, max_steps, temperature, None, top_p, stop_at_sentence)
+    }
+
+    pub fn generate_with_sampling(&self, vocab: &Vocab, seed: &str, max_steps: usize, temperature: f64, top_k: Option<usize>, top_p: f64, stop_at_sentence: bool) -> Result<String, &'static str> {
         let mut ids = vocab.encode(seed);
 
         if ids.is_empty() {
@@ -270,12 +304,25 @@ impl GptModel {
         }
 
         let seed_len = ids.len();
+        let mut kv_cache = self.new_kv_cache();
+        let mut cached_logits: Option<Vec<f64>> = None;
+
+        // Prefill KV-cache when the seed fits within the context window.
+        if seed_len <= self.context {
+            for (pos, &tok) in ids.iter().enumerate() {
+                cached_logits = Some(self.next_logits_cached(tok, pos, &mut kv_cache)?);
+            }
+        }
 
         for _ in 0..max_steps {
-            let mut logits = self.next_logits(&ids)?;
+            let mut logits = if let Some(l) = cached_logits.take() {
+                l
+            } else {
+                self.next_logits(&ids)?
+            };
+
             // Break 5-token phrase loops without penalizing normal spaces/vowels.
             let gen_len = ids.len() - seed_len;
-
             if gen_len >= 8 {
                 let tail = &ids[ids.len() - 5..];
                 let history = &ids[seed_len..ids.len() - 1];
@@ -290,7 +337,7 @@ impl GptModel {
                 }
             }
 
-            let next_id = sample_top_p(&logits, temperature, top_p);
+            let next_id = sample_top_k_top_p(&logits, temperature, top_k, top_p);
             ids.push(next_id);
 
             if stop_at_sentence && ids.len() > seed_len + 2 {
@@ -300,13 +347,19 @@ impl GptModel {
                     }
                 }
             }
+
+            let next_pos = kv_cache.seq_len();
+            
+            if next_pos > 0 && next_pos < self.context {
+                cached_logits = Some(self.next_logits_cached(next_id, next_pos, &mut kv_cache)?);
+            }
         }
 
         return Ok(vocab.decode(&ids))
     }
 }
 
-pub fn sample_top_p(logits: &[f64], temperature: f64, top_p: f64) -> usize {
+pub fn sample_top_k_top_p(logits: &[f64], temperature: f64, top_k: Option<usize>, top_p: f64) -> usize {
     let temperature = temperature.max(1e-6);
     let top_p = top_p.clamp(0.05, 1.0);
     let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -316,16 +369,26 @@ pub fn sample_top_p(logits: &[f64], temperature: f64, top_p: f64) -> usize {
         .map(|(i, &l)| (i, ((l - max_logit) / temperature).exp()))
         .collect();
     let total: f64 = probs.iter().map(|(_, p)| *p).sum();
+    
     if total <= 0.0 {
         return 0;
     }
+    
     for (_, p) in &mut probs {
         *p /= total;
     }
+    
     probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    if let Some(k) = top_k {
+        if k > 0 && k < probs.len() {
+            probs.truncate(k);
+        }
+    }
 
     let mut cumulative = 0.0;
     let mut cutoff = probs.len();
+    
     for (idx, (_, p)) in probs.iter().enumerate() {
         cumulative += *p;
         if cumulative >= top_p {
@@ -333,18 +396,110 @@ pub fn sample_top_p(logits: &[f64], temperature: f64, top_p: f64) -> usize {
             break;
         }
     }
+    
     let kept = &probs[..cutoff.max(1)];
     let kept_sum: f64 = kept.iter().map(|(_, p)| *p).sum();
     let mut draw = rand::rng().random_range(0.0..kept_sum);
+    
     for &(token_id, p) in kept {
         if draw < p {
             return token_id;
         }
         draw -= p;
     }
-    kept[kept.len() - 1].0
+    
+    return kept[kept.len() - 1].0
+}
+
+pub fn sample_top_p(logits: &[f64], temperature: f64, top_p: f64) -> usize {
+    return sample_top_k_top_p(logits, temperature, None, top_p)
 }
 
 pub fn sample(logits: &[f64], temperature: f64) -> usize {
-    sample_top_p(logits, temperature, 1.0)
+    return sample_top_p(logits, temperature, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::gpt::optimizer::GptOptimizer;
+
+    #[test]
+    fn kv_cache_matches_full_forward_logits() {
+        let cfg = GptConfig {
+            vocab_size: 12,
+            context: 8,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 2,
+            d_ff: 16,
+            eps: 1e-5,
+        };
+        let model = GptModel::new(&cfg).unwrap();
+        let tokens = [1usize, 4, 7, 2, 9, 3];
+        let mut cache = model.new_kv_cache();
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let cached_logits = model.next_logits_cached(tok, pos, &mut cache).unwrap();
+            let full_logits = model.next_logits(&tokens[..=pos]).unwrap();
+            assert_eq!(cached_logits.len(), full_logits.len());
+
+            for (i, (c, f)) in cached_logits.iter().zip(&full_logits).enumerate() {
+                assert!(
+                    (c - f).abs() < 1e-10,
+                    "pos={pos} logit[{i}] mismatch: cached={c}, full={f}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sample_top_k_restricts_candidates() {
+        // Only token 2 (10.0) and token 4 (9.5) are in top-2.
+        let logits = [0.1, 0.2, 10.0, 0.3, 9.5, 0.0];
+        for _ in 0..32 {
+            let picked = sample_top_k_top_p(&logits, 1.0, Some(2), 1.0);
+            assert!(
+                picked == 2 || picked == 4,
+                "expected top-2 token (2 or 4), got {picked}"
+            );
+        }
+    }
+
+    #[test]
+    fn overfit_one_batch_drops_loss_toward_zero() {
+        let cfg = GptConfig {
+            vocab_size: 12,
+            context: 8,
+            d_model: 24,
+            n_heads: 2,
+            n_layers: 2,
+            d_ff: 48,
+            eps: 1e-5,
+        };
+        let mut model = GptModel::new(&cfg).unwrap();
+        let mut opt = GptOptimizer::new(&model, 1e-2, 0.0);
+
+        let inputs = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        let targets = [1usize, 2, 3, 4, 5, 6, 7, 8];
+
+        let initial_loss = model.sequence_loss(&inputs, &targets).unwrap();
+        let mut final_loss = initial_loss;
+
+        for _ in 0..120 {
+            model.zero_grad();
+            final_loss = model.accumulate_sequence_grad(&inputs, &targets).unwrap();
+            model.scale_and_clip_grads(1.0, 1.0);
+            opt.step(&mut model).unwrap();
+        }
+
+        assert!(
+            initial_loss > 1.5,
+            "unexpectedly low initial_loss={initial_loss}"
+        );
+        assert!(
+            final_loss < 0.05,
+            "expected overfit loss < 0.05, got final_loss={final_loss}"
+        );
+    }
 }

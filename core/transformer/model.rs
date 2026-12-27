@@ -1,5 +1,29 @@
+use crate::core::transformer::attention::LayerKvCache;
 use crate::core::transformer::block::TransformerBlockCache;
 use crate::core::transformer::{RmsNorm, TransformerBlock, TransformerConfig};
+
+#[derive(Clone, Debug)]
+pub struct TransformerKvCache {
+    pub layers: Vec<LayerKvCache>,
+}
+
+impl TransformerKvCache {
+    pub fn new(n_layers: usize) -> Self {
+        Self {
+            layers: vec![LayerKvCache::new(); n_layers],
+        }
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.layers.first().map_or(0, |l| l.len())
+    }
+
+    pub fn clear(&mut self) {
+        for layer in &mut self.layers {
+            layer.clear();
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TransformerCache {
@@ -90,7 +114,26 @@ impl Transformer {
             block_caches,
             pre_final_norm: h,
         };
+        
         return Ok((out, cache))
+    }
+
+    pub fn forward_step(&self, x_token: &[f64], kv_cache: &mut TransformerKvCache) -> Result<Vec<f64>, &'static str> {
+        if x_token.len() != self.cfg.d_model {
+            return Err("Transformer::forward_step input shape mismatch");
+        }
+        
+        if kv_cache.layers.len() != self.blocks.len() {
+            return Err("Transformer::forward_step kv_cache layer count mismatch");
+        }
+
+        let mut h = x_token.to_vec();
+        
+        for (block, layer_cache) in self.blocks.iter().zip(kv_cache.layers.iter_mut()) {
+            h = block.forward_step(&h, layer_cache)?;
+        }
+
+        return self.final_norm.forward(&h, 1)
     }
 
     pub fn backward_cached(&mut self, cache: &TransformerCache, grad_out: &[f64], seq_len: usize) -> Result<Vec<f64>, &'static str> {
@@ -99,9 +142,11 @@ impl Transformer {
         }
 
         let mut grad = self.final_norm.backward(&cache.pre_final_norm, grad_out, seq_len)?;
+        
         for (block, block_cache) in self.blocks.iter_mut().zip(cache.block_caches.iter()).rev() {
             grad = block.backward_cached(block_cache, &grad, seq_len)?;
         }
+
         return Ok(grad)
     }
 }

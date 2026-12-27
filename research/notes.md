@@ -1,3 +1,14 @@
+##### foundations
+
+the foundations of a neural network is just simple math, in which for a equation for one value and output us `y = mx + b` where `m` is the weights of the model, `x` is the input, and `b` is bias, which is like a shift. the final output whill be a activation function which is relu, which is saying `max(0, y)`, if the value of `y` is less than 0, then it will return 0 else it will return the `y` value .
+
+This is just the math for one input and output value. these equations are done in a matrix like format, which makes it available to produce multiple inputs and output.
+
+In a matrix format, the equation is `relu(wx + b)`. where each inputs have its own weights and its own bias per neuron
+
+all of these are the foundations of a neural network.
+
+
 ##### talking about the types of layers; this was about convolutional layers for process image data.
 - we need to make a Convolutional and Pooling layers which processes the data into width, height and color. what it does is it just glides over the images, picking up 3x3 grid which is color, width and height and it feeds it into the neural network.
 

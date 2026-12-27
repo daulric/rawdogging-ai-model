@@ -1,7 +1,7 @@
 use rand::Rng;
 
 use crate::core::layers::linear::Linear;
-use crate::core::transformer::attention::AttentionCache;
+use crate::core::transformer::attention::{AttentionCache, LayerKvCache};
 use crate::core::transformer::ffn::FeedForwardCache;
 use crate::core::transformer::{FeedForward, MultiHeadAttention, RmsNorm, TransformerConfig};
 
@@ -85,6 +85,24 @@ impl TransformerBlock {
             ffn_cache,
         };
         return Ok((out, cache))
+    }
+
+    pub fn forward_step(&self, x_token: &[f64], kv_cache: &mut LayerKvCache) -> Result<Vec<f64>, &'static str> {
+        let n1 = self.norm1.forward(x_token, 1)?;
+        let a = self.attn.forward_step(&n1, kv_cache)?;
+        let mut h1 = vec![0.0; x_token.len()];
+        for i in 0..x_token.len() {
+            h1[i] = x_token[i] + a[i];
+        }
+
+        let n2 = self.norm2.forward(&h1, 1)?;
+        let f = self.ffn.forward(&n2, 1)?;
+        let mut out = vec![0.0; h1.len()];
+        for i in 0..h1.len() {
+            out[i] = h1[i] + f[i];
+        }
+
+        Ok(out)
     }
 
     pub fn backward(&mut self, x: &[f64], grad_out: &[f64], seq_len: usize) -> Result<Vec<f64>, &'static str> {
