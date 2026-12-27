@@ -58,7 +58,12 @@ pub struct SerializedTransformerBlock {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SerializedGptModel {
     pub config: SerializedGptConfig,
+    #[serde(default)]
     pub vocab: Vec<char>,
+    #[serde(default)]
+    pub bpe_tokens: Vec<String>,
+    #[serde(default)]
+    pub bpe_merges: Vec<(usize, usize)>,
     pub token_embedding: Vec<f64>,
     pub pos_embedding: Vec<f64>,
     pub blocks: Vec<SerializedTransformerBlock>,
@@ -118,7 +123,9 @@ pub fn export_gpt_weights(model: &GptModel, vocab: &Vocab) -> SerializedGptModel
             causal: t_cfg.causal,
             eps: t_cfg.eps,
         },
-        vocab: vocab.chars.clone(),
+        vocab: if vocab.is_bpe() { Vec::new() } else { vocab.chars.clone() },
+        bpe_tokens: if vocab.is_bpe() { vocab.tokens.clone() } else { Vec::new() },
+        bpe_merges: vocab.merges.clone(),
         token_embedding: model.token_embedding.clone(),
         pos_embedding: model.pos_embedding.clone(),
         blocks,
@@ -158,9 +165,18 @@ pub fn import_gpt_weights(serialized: &SerializedGptModel) -> Result<(GptModel, 
         d_ff: serialized.config.d_ff,
         eps: serialized.config.eps,
     };
-    if serialized.vocab.len() != cfg.vocab_size {
-        return Err("SerializedGptModel vocab length mismatch");
-    }
+
+    let vocab = if !serialized.bpe_tokens.is_empty() {
+        if serialized.bpe_tokens.len() != cfg.vocab_size {
+            return Err("SerializedGptModel bpe_tokens length mismatch");
+        }
+        Vocab::from_bpe(serialized.bpe_tokens.clone(), serialized.bpe_merges.clone())
+    } else {
+        if serialized.vocab.len() != cfg.vocab_size {
+            return Err("SerializedGptModel vocab length mismatch");
+        }
+        Vocab::from_chars(serialized.vocab.clone())
+    };
     let mut model = GptModel::new(&cfg)?;
     if model.token_embedding.len() != serialized.token_embedding.len()
         || model.pos_embedding.len() != serialized.pos_embedding.len()
@@ -186,8 +202,7 @@ pub fn import_gpt_weights(serialized: &SerializedGptModel) -> Result<(GptModel, 
     deserialize_norm(&mut model.transformer.final_norm, &serialized.final_norm)?;
     deserialize_linear(&mut model.lm_head, &serialized.lm_head)?;
 
-    let vocab = Vocab::from_chars(serialized.vocab.clone());
-    Ok((model, vocab))
+    return Ok((model, vocab))
 }
 
 #[cfg(test)]

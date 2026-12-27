@@ -250,6 +250,7 @@ pub fn infer_tool_call(user_message: &str) -> Option<ToolCall> {
         "evaluate ",
         "what is ",
         "what's ",
+        "whats ",
     ] {
         if let Some(rest) = clean.strip_prefix(prefix) {
             let expr = rest.trim();
@@ -285,7 +286,11 @@ pub fn infer_tool_call(user_message: &str) -> Option<ToolCall> {
 }
 
 pub fn run_chat_with_tools(model: &GptModel, vocab: &Vocab, user_message: &str, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
-    let base_prompt = format!("q: {}\na: ", user_message.trim());
+    run_chat_with_history(model, vocab, "", user_message, max_steps, temperature, top_p)
+}
+
+pub fn run_chat_with_history(model: &GptModel, vocab: &Vocab, history: &str, user_message: &str, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
+    let base_prompt = format!("{history}q: {}\na: ", user_message.trim().to_lowercase());
     let first_full = model.generate_top_p(vocab, &base_prompt, max_steps, temperature, top_p, true)?;
     let first_reply = extract_reply(&first_full, &base_prompt);
 

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rawdogging_ai_model::aggregation::get_data_set::get_data_set_txt;
 use rawdogging_ai_model::core::gpt::{import_gpt_weights, SerializedGptModel};
-use rawdogging_ai_model::tools::{answer_with_tool, run_chat_with_tools, ToolCall};
+use rawdogging_ai_model::tools::{answer_with_tool, run_chat_with_history, ToolCall};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weights_path = if Path::new("./out/gpt_chat_weights.json").exists() {
@@ -23,8 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.context,
         model.parameter_count()
     );
-    println!("Commands: /search <query> | /calc <expr> | /time | /quit");
+    println!("Commands: /search <query> | /calc <expr> | /time | /clear | /quit");
 
+    let mut history_turns: Vec<String> = Vec::new();
+    let max_history_tokens = model.context.saturating_sub(64);
     let stdin = io::stdin();
     loop {
         print!("\nYou> ");
@@ -39,6 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if input == "/quit" || input == "/exit" {
             break;
+        }
+        if input == "/clear" {
+            history_turns.clear();
+            println!("Conversation history cleared.");
+            continue;
         }
 
         if let Some(q) = input.strip_prefix("/search ") {
@@ -83,11 +90,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let res = run_chat_with_tools(&model, &vocab, input, 140, 0.7, 0.9)?;
+        let mut history = String::new();
+        for turn in &history_turns {
+            history.push_str(turn);
+        }
+        let res = run_chat_with_history(&model, &vocab, &history, input, 140, 0.7, 0.9)?;
         if let (Some(call), Some(obs)) = (res.tool_call, res.observation) {
             println!("Tool[{}]> {obs}", call.name);
         }
         println!("GPT> {}", res.reply);
+
+        history_turns.push(format!(
+            "q: {}\na: {}\n",
+            input.to_lowercase(),
+            res.reply.to_lowercase()
+        ));
+        while !history_turns.is_empty() {
+            let joined: String = history_turns.iter().cloned().collect();
+            if vocab.encode(&joined).len() <= max_history_tokens {
+                break;
+            }
+            history_turns.remove(0);
+        }
     }
 
     Ok(())

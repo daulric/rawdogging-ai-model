@@ -19,6 +19,12 @@ struct CliArgs {
     use_gpu: bool,
     resume: bool,
     top_k: Option<usize>,
+    bpe_vocab: Option<usize>,
+    d_model: usize,
+    n_heads: usize,
+    n_layers: usize,
+    d_ff: usize,
+    out_name: String,
 }
 
 impl Default for CliArgs {
@@ -39,6 +45,12 @@ impl Default for CliArgs {
             use_gpu: true,
             resume: false,
             top_k: Some(40),
+            bpe_vocab: None,
+            d_model: 128,
+            n_heads: 8,
+            n_layers: 4,
+            d_ff: 512,
+            out_name: "gpt_weights".to_string(),
         }
     }
 }
@@ -92,6 +104,31 @@ fn parse_args() -> Result<CliArgs, Box<dyn std::error::Error>> {
                 let k: usize = args.get(i).ok_or("missing value for --top-k")?.parse()?;
                 cfg.top_k = (k > 0).then_some(k);
             }
+            "--bpe" => {
+                i += 1;
+                let v: usize = args.get(i).ok_or("missing value for --bpe")?.parse()?;
+                cfg.bpe_vocab = (v > 0).then_some(v);
+            }
+            "--d-model" => {
+                i += 1;
+                cfg.d_model = args.get(i).ok_or("missing value for --d-model")?.parse()?;
+            }
+            "--n-heads" => {
+                i += 1;
+                cfg.n_heads = args.get(i).ok_or("missing value for --n-heads")?.parse()?;
+            }
+            "--n-layers" => {
+                i += 1;
+                cfg.n_layers = args.get(i).ok_or("missing value for --n-layers")?.parse()?;
+            }
+            "--d-ff" => {
+                i += 1;
+                cfg.d_ff = args.get(i).ok_or("missing value for --d-ff")?.parse()?;
+            }
+            "--out" => {
+                i += 1;
+                cfg.out_name = args.get(i).ok_or("missing value for --out")?.to_string();
+            }
             "--resume" => cfg.resume = true,
             "--cpu" => cfg.use_gpu = false,
             other => {
@@ -135,14 +172,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let serialized: SerializedGptModel = serde_json::from_str(&weights_raw)?;
         import_gpt_weights(&serialized)?
     } else {
-        let vocab = Vocab::from_text(&normalized);
+        let vocab = if let Some(bpe_size) = cli.bpe_vocab {
+            println!("Training BPE vocab (target={bpe_size})...");
+            Vocab::train_bpe(&normalized, bpe_size)
+        } else {
+            Vocab::from_text(&normalized)
+        };
         let model_cfg = GptConfig {
             vocab_size: vocab.len(),
             context: cli.context,
-            d_model: 128,
-            n_heads: 8,
-            n_layers: 4,
-            d_ff: 512,
+            d_model: cli.d_model,
+            n_heads: cli.n_heads,
+            n_layers: cli.n_layers,
+            d_ff: cli.d_ff,
             eps: 1e-5,
         };
         (GptModel::new(&model_cfg)?, vocab)
@@ -177,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let exported = export_gpt_weights(&model, &vocab);
     let weights_json = serde_json::to_string_pretty(&exported)?;
-    save_to_file("gpt_weights", "json", &weights_json)?;
+    save_to_file(&cli.out_name, "json", &weights_json)?;
 
     println!("\nSample completed sentences:");
     for seed in ["the ", "i think ", "she was ", "do you "] {

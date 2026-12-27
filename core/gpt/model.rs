@@ -340,12 +340,8 @@ impl GptModel {
             let next_id = sample_top_k_top_p(&logits, temperature, top_k, top_p);
             ids.push(next_id);
 
-            if stop_at_sentence && ids.len() > seed_len + 2 {
-                if let Some(&ch) = vocab.chars.get(next_id) {
-                    if matches!(ch, '.' | '?' | '!' | '\n') {
-                        break;
-                    }
-                }
+            if stop_at_sentence && ids.len() > seed_len + 2 && vocab.token_ends_sentence(next_id) {
+                break;
             }
 
             let next_pos = kv_cache.seq_len();
