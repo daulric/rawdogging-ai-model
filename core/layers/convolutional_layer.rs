@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use crate::core::activation::{relu, classify_activation, ActivationKind, ActivationFn };
+use crate::core::activation::{
+    activation_derivative_raw, classify_activation, relu, ActivationFn, ActivationKind,
+};
 use crate::core::matrix::Matrix;
 use crate::core::neuron::Neuron;
 
@@ -187,17 +189,7 @@ impl Conv2DLayer {
                     let z_val = self.last_zs[f_idx][oy][ox];
                     let a_val = self.last_outputs[f_idx][oy][ox];
 
-                    let derivative = match self.activation_kind {
-                        ActivationKind::Relu => {
-                            if z_val > 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        }
-                        ActivationKind::Sigmoid => a_val * (1.0 - a_val),
-                        ActivationKind::Softmax | ActivationKind::Linear => 1.0,
-                    };
+                    let derivative = activation_derivative_raw(self.activation_kind, z_val, a_val);
 
                     let delta = err_val * derivative;
                     if delta == 0.0 {

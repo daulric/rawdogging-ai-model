@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::core::activation::{classify_activation, ActivationKind};
+use crate::core::activation::{activation_derivative_raw, classify_activation, ActivationKind};
 use crate::core::layers::convolutional_layer::{Conv2DLayer, Tensor3D};
 use crate::core::layers::dense_layer::Layer;
 use crate::core::layers::pooling_layer::{GlobalAvgPool2D, MaxPool2DLayer};
@@ -230,17 +230,7 @@ fn train_cnn_sample_pooled(conv_layers: &mut [Conv2DLayer], pool_layers: &mut [O
                 let deriv = if layer_kind == ActivationKind::Softmax && layer_index == num_dense - 1 {
                     1.0
                 } else {
-                    match classify_activation(neuron.activation_fn) {
-                        ActivationKind::Relu => {
-                            if z_val > 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        }
-                        ActivationKind::Sigmoid => a_val * (1.0 - a_val),
-                        ActivationKind::Softmax | ActivationKind::Linear => 1.0,
-                    }
+                    activation_derivative_raw(classify_activation(neuron.activation_fn), z_val, a_val)
                 };
 
                 err_val * deriv

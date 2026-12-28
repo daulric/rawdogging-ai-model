@@ -1,3 +1,4 @@
+use crate::core::activation::{gelu_derivative_raw, gelu_raw};
 use crate::core::layers::linear::Linear;
 use crate::core::transformer::TransformerConfig;
 
@@ -39,8 +40,7 @@ impl FeedForward {
         let mut hidden = pre_act.clone();
 
         for v in &mut hidden {
-            let c = 0.797_884_560_8 * (*v + 0.044_715 * v.powi(3));
-            *v = 0.5 * *v * (1.0 + c.tanh());
+            *v = gelu_raw(*v);
         }
 
         let out = self.fc2.forward(&hidden, tokens)?;
@@ -60,14 +60,8 @@ impl FeedForward {
     pub fn backward_cached(&mut self, cache: &FeedForwardCache, grad_out: &[f64], tokens: usize) -> Result<Vec<f64>, &'static str> {
         let mut grad_pre = self.fc2.backward(&cache.hidden, grad_out, tokens)?;
 
-        for (value, grad) in cache.pre_act.iter().zip(&mut grad_pre) {
-            let u = 0.797_884_560_8 * (value + 0.044_715 * value.powi(3));
-            let tanh_u = u.tanh();
-            let du = 0.797_884_560_8 * (1.0 + 0.134_145 * value.powi(2));
-            let derivative = 0.5 * (1.0 + tanh_u)
-                + 0.5 * value * (1.0 - tanh_u.powi(2)) * du;
-
-            *grad *= derivative;
+        for (&value, grad) in cache.pre_act.iter().zip(&mut grad_pre) {
+            *grad *= gelu_derivative_raw(value);
         }
 
         return self.fc1.backward(&cache.x, &grad_pre, tokens)

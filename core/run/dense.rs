@@ -1,4 +1,6 @@
-use crate::core::activation::{classify_activation, softmax, ActivationKind};
+use crate::core::activation::{
+    activation_derivative_raw, classify_activation, gelu_raw, softmax, ActivationKind,
+};
 use crate::core::layers::dense_layer::Layer;
 use crate::core::matrix::Matrix;
 use crate::core::gpu::GpuLayer0Trainer;
@@ -59,6 +61,7 @@ pub fn forward_pass_flat(layers: &mut [Layer], input: &[f64]) -> Matrix {
                             0.0
                         }
                     }
+                    ActivationKind::Gelu => gelu_raw(z),
                     ActivationKind::Sigmoid => 1.0 / (1.0 + (-z).exp()),
                     ActivationKind::Softmax | ActivationKind::Linear => {
                         (neuron.activation_fn)(&vec![vec![z]])[0][0]
@@ -181,17 +184,7 @@ fn train_sample(layers: &mut [Layer], sample: &TrainingSample, learning_rate: f6
                 let deriv = if layer_kind == ActivationKind::Softmax && layer_index == num_layers - 1 {
                     1.0
                 } else {
-                    match classify_activation(neuron.activation_fn) {
-                        ActivationKind::Relu => {
-                            if z_val > 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        }
-                        ActivationKind::Sigmoid => a_val * (1.0 - a_val),
-                        ActivationKind::Softmax | ActivationKind::Linear => 1.0,
-                    }
+                    activation_derivative_raw(classify_activation(neuron.activation_fn), z_val, a_val)
                 };
 
                 err_val * deriv
