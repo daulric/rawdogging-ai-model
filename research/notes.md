@@ -73,3 +73,6 @@ transformers in ai are just a mini neural network. so imagine connecting transfo
 relu is just max(0, x) where any value less than 0, will return 0 else the x value. This is makes a sharp turn which can cause the model to loose essential data during processing
 
 gelu takes that number and slightly adjusts it to make the negative values as close to 0 as possible.
+
+
+nb: using gelu most likely reduced the number of inactivity in the neurons
