@@ -249,6 +249,12 @@
       line-height: 1.4;
     }
 
+    .msg.tool.search .msg-bubble {
+      background: rgba(148, 163, 184, 0.08);
+      border-color: rgba(148, 163, 184, 0.25);
+      color: var(--muted);
+    }
+
     .msg-meta {
       font-size: 0.72rem;
       color: var(--muted);
@@ -479,14 +485,26 @@
       }
 
       function loadModelFromJson(raw) {
-        if (!raw || !raw.config || !Array.isArray(raw.vocab) || !Array.isArray(raw.blocks)) {
+        const hasBpe = Array.isArray(raw?.bpe_tokens) && raw.bpe_tokens.length > 0;
+        if (!raw || !raw.config || (!hasBpe && !Array.isArray(raw.vocab)) || !Array.isArray(raw.blocks)) {
           throw new Error("Invalid gpt_weights.json schema (missing config, vocab, or blocks).");
         }
         const cfg = raw.config;
-        const vocab = raw.vocab;
+        const vocab = hasBpe ? raw.bpe_tokens : raw.vocab;
+        const merges = hasBpe && Array.isArray(raw.bpe_merges) ? raw.bpe_merges : [];
         const charToId = new Map();
-        vocab.forEach((ch, idx) => charToId.set(ch, idx));
+        vocab.forEach((tok, idx) => {
+          if ([...tok].length === 1) charToId.set(tok, idx);
+        });
         const fallbackId = charToId.has(" ") ? charToId.get(" ") : 0;
+        const mergeRanks = new Map();
+        if (merges.length > 0) {
+          const baseCount = vocab.length - merges.length;
+          for (let rank = 0; rank < merges.length; rank++) {
+            const [a, b] = merges[rank];
+            mergeRanks.set(`${a},${b}`, [rank, baseCount + rank]);
+          }
+        }
 
         const blocks = raw.blocks.map((b) => ({
           norm1: parseNorm(b.norm1),
@@ -514,6 +532,8 @@
           headDim,
           attnScale: 1.0 / Math.sqrt(headDim),
           vocab,
+          merges,
+          mergeRanks,
           charToId,
           fallbackId,
           tokenEmbedding: toF32(raw.token_embedding),
@@ -555,13 +575,65 @@
         return parsed;
       }
 
+      function pretokenize(text) {
+        const chars = [...text];
+        const chunks = [];
+        const isAlpha = (c) => /\p{L}/u.test(c);
+        let i = 0;
+        while (i < chars.length) {
+          const ch = chars[i];
+          if (ch === "\n") {
+            chunks.push(ch);
+            i += 1;
+          } else if (ch === " " && i + 1 < chars.length && isAlpha(chars[i + 1])) {
+            let end = i + 2;
+            while (end < chars.length && isAlpha(chars[end])) end += 1;
+            chunks.push(chars.slice(i, end).join(""));
+            i = end;
+          } else if (isAlpha(ch)) {
+            let end = i + 1;
+            while (end < chars.length && isAlpha(chars[end])) end += 1;
+            chunks.push(chars.slice(i, end).join(""));
+            i = end;
+          } else {
+            chunks.push(ch);
+            i += 1;
+          }
+        }
+        return chunks;
+      }
+
       function encodeText(m, text) {
         const normalized = text.replace(/\r\n/g, "\n").toLowerCase();
-        const ids = [];
-        for (const ch of normalized) {
-          ids.push(m.charToId.has(ch) ? m.charToId.get(ch) : m.fallbackId);
+        if (!m.merges || m.merges.length === 0) {
+          const ids = [];
+          for (const ch of normalized) {
+            ids.push(m.charToId.has(ch) ? m.charToId.get(ch) : m.fallbackId);
+          }
+          return ids;
         }
-        return ids;
+        const out = [];
+        for (const chunk of pretokenize(normalized)) {
+          const ids = [...chunk].map((ch) => (m.charToId.has(ch) ? m.charToId.get(ch) : m.fallbackId));
+          while (ids.length >= 2) {
+            let bestPos = -1;
+            let bestRank = Infinity;
+            let bestMerged = 0;
+            for (let i = 0; i < ids.length - 1; i++) {
+              const entry = m.mergeRanks.get(`${ids[i]},${ids[i + 1]}`);
+              if (entry && entry[0] < bestRank) {
+                bestRank = entry[0];
+                bestPos = i;
+                bestMerged = entry[1];
+              }
+            }
+            if (bestPos === -1) break;
+            ids[bestPos] = bestMerged;
+            ids.splice(bestPos + 1, 1);
+          }
+          out.push(...ids);
+        }
+        return out;
       }
 
       function matVec(layer, x, out) {
@@ -779,18 +851,23 @@
 
           softmaxInto(logits, temperature, probs);
           const pick = sampleTopP(probs, topP);
-          const ch = m.vocab[pick] ?? "";
-          if (ch === "\n" && reply.trim().length > 0) {
+          const tok = m.vocab[pick] ?? "";
+          const nlIdx = tok.indexOf("\n");
+          if (nlIdx !== -1 && reply.trim().length > 0) {
+            reply += tok.slice(0, nlIdx);
             break;
           }
-          reply += ch;
+          reply += tok;
           winIds.push(pick);
 
-          if ((ch === "." || ch === "?" || ch === "!") && reply.trim().length > 3) {
+          if (/[.?!]/.test(tok) && reply.trim().length > 3) {
             sentencesDone++;
             if (sentencesDone >= targetSentences) {
               break;
             }
+          }
+          if (reply.length >= maxChars) {
+            break;
           }
 
           if (i + 1 < maxChars) {
@@ -1237,7 +1314,12 @@
         const call = parseToolCall(reply) || inferToolCall(pendingToolState.userText);
         if (call) {
           pendingToolState.ranTool = true;
-          appendMessage("tool", `Executing ${call.name}${call.arg ? `("${call.arg}")` : "()"}...`);
+          const pendingMsg =
+            call.name === "search" && call.arg
+              ? `Searching the internet for "${call.arg}"...`
+              : `Executing ${call.name}${call.arg ? `("${call.arg}")` : "()"}...`;
+          const toolWrap = appendMessage("tool", pendingMsg);
+          if (call.name === "search") toolWrap.classList.add("search");
           const obs = await executeTool(call.name, call.arg);
           const toolMsgs = messagesEl.querySelectorAll(".msg.tool .msg-bubble");
           if (toolMsgs.length > 0) {
@@ -1334,7 +1416,12 @@
           appendMessage("tool", "Commands: /search <query> | /calc <expr> | /time | or ask naturally for (search: ...) / (calc: ...) / (time).");
           return;
         }
-        const toolWrap = appendMessage("tool", `Executing ${slash.name}${slash.arg ? `("${slash.arg}")` : "()"}...`);
+        const pendingMsg =
+          slash.name === "search" && slash.arg
+            ? `Searching the internet for "${slash.arg}"...`
+            : `Executing ${slash.name}${slash.arg ? `("${slash.arg}")` : "()"}...`;
+        const toolWrap = appendMessage("tool", pendingMsg);
+        if (slash.name === "search") toolWrap.classList.add("search");
         const obs = await executeTool(slash.name, slash.arg);
         toolWrap.querySelector(".msg-bubble").textContent = `${slash.name}${slash.arg ? `("${slash.arg}")` : "()"} -> ${obs}`;
         const callTag = slash.name === "time" ? "(time)" : `(${slash.name}: ${slash.arg})`;

@@ -2,6 +2,8 @@ pub mod calc;
 pub mod search;
 pub mod time;
 
+use std::io::Write;
+
 use crate::core::gpt::{GptModel, Vocab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +48,14 @@ pub fn parse_tool_call(text: &str) -> Option<ToolCall> {
 
 pub fn execute_tool(name: &str, arg: &str) -> String {
     return match name {
-        "search" => search::search(arg),
+        "search" => {
+            let q = arg.trim();
+            if !q.is_empty() {
+                println!("\x1b[90mTool[search]> Searching the internet for \"{q}\"...\x1b[0m");
+                let _ = std::io::stdout().flush();
+            }
+            search::search(arg)
+        }
         "calc" => calc::eval_math(arg).unwrap_or_else(|e| format!("calc error: {e}")),
         "time" => time::current_time_str(),
         _ => format!("unknown tool \"{name}\""),

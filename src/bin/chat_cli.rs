@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let res = answer_with_tool(&model, &vocab, &format!("search {q}"), call, 140, 0.7, 0.9)?;
             if let Some(obs) = res.observation {
-                println!("Tool[search]> {obs}");
+                println!("\x1b[90mTool[search: {q}]> {obs}\x1b[0m");
             }
             println!("GPT> {}", res.reply);
             continue;
@@ -96,7 +96,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let res = run_chat_with_history(&model, &vocab, &history, input, 140, 0.7, 0.9)?;
         if let (Some(call), Some(obs)) = (res.tool_call, res.observation) {
-            println!("Tool[{}]> {obs}", call.name);
+            let line = if call.arg.trim().is_empty() {
+                format!("Tool[{}]> {obs}", call.name)
+            } else {
+                format!("Tool[{}: {}]> {obs}", call.name, call.arg.trim())
+            };
+            if call.name == "search" {
+                println!("\x1b[90m{line}\x1b[0m");
+            } else {
+                println!("{line}");
+            }
         }
         println!("GPT> {}", res.reply);
 
