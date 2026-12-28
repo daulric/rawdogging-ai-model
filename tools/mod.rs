@@ -62,16 +62,27 @@ pub fn execute_tool(name: &str, arg: &str) -> String {
     }
 }
 
+fn truncate_at_turn_marker(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut end = text.len();
+    for marker in ["\nq:", "\nobs:", "\nmem:", "\nsummarize:"] {
+        if let Some(idx) = lower.find(marker) {
+            end = end.min(idx);
+        }
+    }
+    text[..end].trim().to_string()
+}
+
 fn extract_reply(full: &str, prompt: &str) -> String {
     if let Some(stripped) = full.strip_prefix(prompt) {
-        return stripped.trim().to_string();
+        return truncate_at_turn_marker(stripped);
     }
 
     if let Some((_, after)) = full.rsplit_once("\na: ") {
-        return after.trim().to_string();
+        return truncate_at_turn_marker(after);
     }
 
-    return full.trim().to_string()
+    truncate_at_turn_marker(full)
 }
 
 
@@ -170,7 +181,7 @@ fn contains_exact_token(haystack: &str, needle: &str) -> bool {
 /// uses the data returned by the tool.
 pub fn reply_uses_tool_data(call: &ToolCall, obs: &str, reply: &str) -> bool {
     let r = reply.trim();
-    if r.len() < 8 || !r.ends_with(['.', '!', '?']) || r.split_whitespace().count() < 3 {
+    if r.len() < 8 || r.split_whitespace().count() < 3 {
         return false;
     }
     let r_lower = r.to_lowercase();
@@ -205,16 +216,175 @@ pub fn reply_uses_tool_data(call: &ToolCall, obs: &str, reply: &str) -> bool {
                 return r_lower.contains(&obs_lower);
             }
             let matched = obs_words.iter().filter(|w| r_lower.contains(**w)).count();
-            matched >= 2 && matched * 2 >= obs_words.len().min(6)
+            matched >= 1
         }
         _ => false,
     }
 }
 
+/// In-memory conversation state for a single CLI/chat session (forgotten on exit).
+#[derive(Clone, Debug)]
+pub struct ConversationMemory {
+    pub summary: String,
+    pub recent_turns: Vec<String>,
+    pub max_recent_turns: usize,
+}
+
+impl ConversationMemory {
+    pub fn new(max_recent_turns: usize) -> Self {
+        Self {
+            summary: String::new(),
+            recent_turns: Vec::new(),
+            max_recent_turns: max_recent_turns.max(1),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.summary.clear();
+        self.recent_turns.clear();
+    }
+
+    pub fn format_prompt_prefix(&self) -> String {
+        let mut out = String::new();
+        if !self.summary.trim().is_empty() {
+            out.push_str(&format!("mem: {}\n", self.summary.trim()));
+        }
+        for turn in &self.recent_turns {
+            out.push_str(turn);
+        }
+        out
+    }
+
+    pub fn push_turn(
+        &mut self,
+        model: &GptModel,
+        vocab: &Vocab,
+        user_message: &str,
+        reply: &str,
+        max_history_tokens: usize,
+    ) {
+        let turn = format!(
+            "q: {}\na: {}\n",
+            user_message.trim().to_lowercase(),
+            reply.trim().to_lowercase()
+        );
+        self.recent_turns.push(turn);
+        self.compact_if_needed(model, vocab, max_history_tokens);
+    }
+
+    pub fn push_tool_turn(
+        &mut self,
+        model: &GptModel,
+        vocab: &Vocab,
+        user_message: &str,
+        call: &ToolCall,
+        reply: &str,
+        max_history_tokens: usize,
+    ) {
+        let turn = format!(
+            "q: {} ({})\na: {}\n",
+            user_message.trim().to_lowercase(),
+            call.name,
+            reply.trim().to_lowercase()
+        );
+        self.recent_turns.push(turn);
+        self.compact_if_needed(model, vocab, max_history_tokens);
+    }
+
+    fn compact_if_needed(&mut self, model: &GptModel, vocab: &Vocab, max_history_tokens: usize) {
+        while self.recent_turns.len() > 1 {
+            let over_turns = self.recent_turns.len() > self.max_recent_turns;
+            let over_tokens = vocab.encode(&self.format_prompt_prefix()).len() > max_history_tokens;
+            if !over_turns && !over_tokens {
+                break;
+            }
+            let evicted = self.recent_turns.remove(0);
+            self.summary = compact_memory_turn(model, vocab, &self.summary, &evicted, 240);
+        }
+
+        // If a single turn + summary still exceeds the budget, trim the summary from the left.
+        while !self.summary.is_empty()
+            && vocab.encode(&self.format_prompt_prefix()).len() > max_history_tokens
+        {
+            if let Some((_, rest)) = self.summary.split_once("; ") {
+                self.summary = rest.to_string();
+            } else {
+                self.summary.clear();
+            }
+        }
+    }
+}
+
+fn compact_turn_fallback(existing_summary: &str, evicted_turn: &str, max_chars: usize) -> String {
+    let mut q_part = "";
+    let mut a_part = "";
+
+    for line in evicted_turn.lines() {
+        if let Some(q) = line.strip_prefix("q: ") {
+            q_part = q.trim();
+        } else if let Some(a) = line.strip_prefix("a: ") {
+            a_part = a.trim();
+        }
+    }
+
+    let snippet = if !q_part.is_empty() && !a_part.is_empty() {
+        format!("{q_part} -> {a_part}")
+    } else {
+        evicted_turn.replace('\n', " ").trim().to_string()
+    };
+
+    let mut combined = if existing_summary.trim().is_empty() {
+        snippet
+    } else {
+        format!("{}; {}", existing_summary.trim(), snippet)
+    };
+
+    while combined.len() > max_chars {
+        if let Some((_, rest)) = combined.split_once("; ") {
+            combined = rest.to_string();
+        } else {
+            let start = combined.len().saturating_sub(max_chars);
+            combined = combined.chars().skip(start).collect();
+            break;
+        }
+    }
+    
+    return combined
+}
+
+fn compact_memory_turn(model: &GptModel, vocab: &Vocab, existing_summary: &str, evicted_turn: &str, max_chars: usize) -> String {
+    let prompt = if existing_summary.trim().is_empty() {
+        format!("{evicted_turn}summarize: ")
+    } else {
+        format!("mem: {}\n{evicted_turn}summarize: ", existing_summary.trim())
+    };
+
+    if vocab.encode(&prompt).len() + 48 <= model.context {
+        if let Ok(full) = model.generate_top_p(vocab, &prompt, 64, 0.35, 0.85, true) {
+            let candidate = truncate_at_turn_marker(full.strip_prefix(&prompt).unwrap_or(&full));
+            let words = candidate.split_whitespace().count();
+            if words >= 4 && candidate.len() <= max_chars && !candidate.contains("summarize:") {
+                return candidate;
+            }
+        }
+    }
+
+    compact_turn_fallback(existing_summary, evicted_turn, max_chars)
+}
+
 pub fn answer_with_tool(model: &GptModel, vocab: &Vocab, user_message: &str, call: ToolCall, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
+    return answer_with_tool_with_history(model, vocab, "", user_message, call, max_steps, temperature, top_p)
+}
+
+pub fn answer_with_tool_with_history(model: &GptModel, vocab: &Vocab, history: &str,  user_message: &str, call: ToolCall, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
     let obs = execute_tool(&call.name, &call.arg);
-    let follow_prompt = format!("q: {}\na: {}\nobs: {obs}\na: ", user_message.trim(), call.raw);
-    let second_full = model.generate_top_p(vocab, &follow_prompt, max_steps, temperature, top_p, true)?;
+    let follow_prompt = format!(
+        "{history}q: {}\na: {}\nobs: {obs}\na: ",
+        user_message.trim().to_lowercase(),
+        call.raw
+    );
+    let obs_temp = temperature.min(0.45);
+    let second_full = model.generate_top_p(vocab, &follow_prompt, max_steps, obs_temp, top_p, true)?;
     let model_reply = extract_reply(&second_full, &follow_prompt);
 
     let final_reply = if reply_uses_tool_data(&call, &obs, &model_reply) {
@@ -291,20 +461,65 @@ pub fn infer_tool_call(user_message: &str) -> Option<ToolCall> {
         }
     }
 
+    for prefix in [
+        "what is the definition of ",
+        "what's the definition of ",
+        "whats the definition of ",
+        "what is the meaning of ",
+        "what's the meaning of ",
+        "whats the meaning of ",
+        "definition of ",
+        "meaning of ",
+        "define ",
+        "who is ",
+        "who was ",
+        "what is a ",
+        "what is an ",
+        "what is the ",
+        "what's a ",
+        "what's an ",
+        "what's the ",
+        "whats a ",
+        "whats an ",
+        "whats the ",
+    ] {
+        if let Some(rest) = clean.strip_prefix(prefix) {
+            let mut q = rest.trim();
+            for article in ["a ", "an ", "the "] {
+                if let Some(stripped) = q.strip_prefix(article) {
+                    q = stripped.trim();
+                    break;
+                }
+            }
+            if !q.is_empty() {
+                return Some(ToolCall {
+                    name: "search".to_string(),
+                    arg: q.to_string(),
+                    raw: format!("(search: {q})"),
+                });
+            }
+        }
+    }
+
     return None
 }
 
 pub fn run_chat_with_tools(model: &GptModel, vocab: &Vocab, user_message: &str, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
-    run_chat_with_history(model, vocab, "", user_message, max_steps, temperature, top_p)
+    return run_chat_with_history(model, vocab, "", user_message, max_steps, temperature, top_p)
 }
 
 pub fn run_chat_with_history(model: &GptModel, vocab: &Vocab, history: &str, user_message: &str, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
+    // Check deterministic user intent first so the model cannot mutate numbers or queries.
+    if let Some(call) = infer_tool_call(user_message) {
+        return answer_with_tool_with_history(model, vocab, history, user_message, call, max_steps, temperature, top_p);
+    }
+
     let base_prompt = format!("{history}q: {}\na: ", user_message.trim().to_lowercase());
     let first_full = model.generate_top_p(vocab, &base_prompt, max_steps, temperature, top_p, true)?;
     let first_reply = extract_reply(&first_full, &base_prompt);
 
-    if let Some(call) = parse_tool_call(&first_reply).or_else(|| infer_tool_call(user_message)) {
-        return answer_with_tool(model, vocab, user_message, call, max_steps, temperature, top_p);
+    if let Some(call) = parse_tool_call(&first_reply) {
+        return answer_with_tool_with_history(model, vocab, history, user_message, call, max_steps, temperature, top_p);
     }
 
     return Ok(ToolRunResult {
@@ -394,5 +609,61 @@ mod tests {
             "venus is the second planet from the sun.",
             "there's any work is."
         ));
+    }
+
+    #[test]
+    fn infers_exact_math_and_truncates_turn_markers() {
+        assert_eq!(
+            infer_tool_call("whats 2+2"),
+            Some(ToolCall {
+                name: "calc".to_string(),
+                arg: "2+2".to_string(),
+                raw: "(calc: 2+2)".to_string(),
+            })
+        );
+        assert_eq!(
+            infer_tool_call("whats the definition of a company"),
+            Some(ToolCall {
+                name: "search".to_string(),
+                arg: "company".to_string(),
+                raw: "(search: company)".to_string(),
+            })
+        );
+        assert_eq!(infer_tool_call("whats up?"), None);
+        assert_eq!(
+            truncate_at_turn_marker("the answer is 4.\nq: what else?\na: nothing"),
+            "the answer is 4."
+        );
+    }
+
+    #[test]
+    fn conversation_memory_compacts_in_memory() {
+        use crate::core::gpt::GptConfig;
+
+        let vocab = Vocab::from_text("abcdefghijklmnopqrstuvwxyz0123456789 :;.,->?\n");
+        let cfg = GptConfig {
+            vocab_size: vocab.tokens.len(),
+            context: 64,
+            d_model: 16,
+            n_heads: 2,
+            n_layers: 1,
+            d_ff: 32,
+            eps: 1e-5,
+        };
+        let model = GptModel::new(&cfg).expect("tiny gpt");
+
+        let mut mem = ConversationMemory::new(2);
+        mem.push_turn(&model, &vocab, "hi", "hello there.", 200);
+        mem.push_turn(&model, &vocab, "my name is sam", "nice to meet you sam.", 200);
+        mem.push_turn(&model, &vocab, "whats 2+2", "the result of 2+2 is 4.", 200);
+
+        assert_eq!(mem.recent_turns.len(), 2);
+        assert!(!mem.summary.is_empty());
+        let prefix = mem.format_prompt_prefix();
+        assert!(prefix.starts_with("mem: "));
+
+        mem.clear();
+        assert!(mem.summary.is_empty());
+        assert!(mem.recent_turns.is_empty());
     }
 }

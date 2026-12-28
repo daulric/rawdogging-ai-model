@@ -431,6 +431,9 @@
     let worker = null;
     let workerBusy = false;
     let history = [];
+    let memorySummary = "";
+    const MAX_RECENT_MESSAGES = 8; // 4 q/a turns in working buffer; older turns compact into memorySummary
+    const MAX_MEMORY_CHARS = 240;
 
     const dropzone = document.getElementById("dropzone");
     const fileInput = document.getElementById("fileInput");
@@ -1142,7 +1145,7 @@
 
     function replyUsesToolData(call, obs, reply) {
       const r = String(reply || "").trim();
-      if (r.length < 8 || !/[.!?]$/.test(r) || r.split(/\s+/).length < 3) return false;
+      if (r.length < 8 || r.split(/\s+/).length < 3) return false;
       const rLower = r.toLowerCase();
       const obsLower = String(obs || "").trim().toLowerCase();
 
@@ -1165,10 +1168,10 @@
         ) {
           return false;
         }
-        const obsWords = obsLower.split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+        const obsWords = obsLower.split(/[^a-z0-9]+/i).filter((w) => w.length >= 4);
         if (obsWords.length === 0) return rLower.includes(obsLower);
         const matched = obsWords.filter((w) => rLower.includes(w)).length;
-        return matched >= 2 && matched * 2 >= Math.min(obsWords.length, 6);
+        return matched >= 1;
       }
       return false;
     }
@@ -1243,8 +1246,8 @@
 
     let pendingToolState = null;
 
-    function runGeneration(prompt, metaOverride = null) {
-      const temperature = parseFloat(tempRange.value);
+    function runGeneration(prompt, metaOverride = null, tempOverride = null) {
+      const temperature = tempOverride !== null ? tempOverride : parseFloat(tempRange.value);
       const topP = parseFloat(topPRange.value);
       const maxChars = parseInt(maxCharsRange.value, 10);
       const targetSentences = parseInt(sentencesRange.value, 10);
@@ -1288,7 +1291,7 @@
         return { name: "time", arg: "", raw: "(time)" };
       }
 
-      for (const prefix of ["calculate ", "compute ", "eval ", "evaluate ", "what is ", "what's "]) {
+      for (const prefix of ["calculate ", "compute ", "eval ", "evaluate ", "what is ", "what's ", "whats "]) {
         if (clean.startsWith(prefix)) {
           const expr = clean.slice(prefix.length).trim();
           const hasDigit = /\d/.test(expr);
@@ -1306,12 +1309,84 @@
           if (q) return { name: "search", arg: q, raw: `(search: ${q})` };
         }
       }
+
+      for (const prefix of [
+        "what is the definition of ",
+        "what's the definition of ",
+        "whats the definition of ",
+        "what is the meaning of ",
+        "what's the meaning of ",
+        "whats the meaning of ",
+        "definition of ",
+        "meaning of ",
+        "define ",
+        "who is ",
+        "who was ",
+        "what is a ",
+        "what is an ",
+        "what is the ",
+        "what's a ",
+        "what's an ",
+        "what's the ",
+        "whats a ",
+        "whats an ",
+        "whats the ",
+      ]) {
+        if (clean.startsWith(prefix)) {
+          let q = clean.slice(prefix.length).trim().replace(/^(a|an|the)\s+/i, "").trim();
+          if (q) return { name: "search", arg: q, raw: `(search: ${q})` };
+        }
+      }
       return null;
     }
 
+    function truncateAtTurnMarker(text) {
+      const lower = String(text || "").toLowerCase();
+      let end = text.length;
+      for (const marker of ["\nq:", "\nobs:", "\nmem:", "\nsummarize:"]) {
+        const idx = lower.indexOf(marker);
+        if (idx !== -1 && idx < end) end = idx;
+      }
+      return text.slice(0, end).trim();
+    }
+
+    function compactMemoryIfNeeded() {
+      while (history.length > MAX_RECENT_MESSAGES) {
+        const qMsg = history.shift();
+        const aMsg = history[0]?.role === "bot" ? history.shift() : null;
+        const qText = (qMsg?.text || "").trim().toLowerCase();
+        const aText = (aMsg?.text || "").trim().toLowerCase();
+        const snippet = aText ? `${qText} -> ${aText}` : qText;
+        if (!snippet) continue;
+        memorySummary = memorySummary ? `${memorySummary}; ${snippet}` : snippet;
+        while (memorySummary.length > MAX_MEMORY_CHARS) {
+          const idx = memorySummary.indexOf("; ");
+          if (idx !== -1) {
+            memorySummary = memorySummary.slice(idx + 2);
+          } else {
+            memorySummary = memorySummary.slice(memorySummary.length - MAX_MEMORY_CHARS);
+            break;
+          }
+        }
+      }
+    }
+
+    function buildHistoryPrefix() {
+      if (promptMode.value !== "dialogue") return "";
+      const lines = [];
+      if (memorySummary.trim()) {
+        lines.push(`mem: ${memorySummary.trim()}`);
+      }
+      for (const m of history) {
+        lines.push(`${m.role === "user" ? "q" : "a"}: ${m.text.toLowerCase()}`);
+      }
+      return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+    }
+
     async function finishBotTurn(reply, elapsed) {
+      const cleanReply = truncateAtTurnMarker(reply);
       if (toolMode.value === "auto" && pendingToolState && !pendingToolState.ranTool) {
-        const call = parseToolCall(reply) || inferToolCall(pendingToolState.userText);
+        const call = parseToolCall(cleanReply);
         if (call) {
           pendingToolState.ranTool = true;
           const pendingMsg =
@@ -1328,22 +1403,27 @@
           pendingToolState.call = call;
           pendingToolState.obs = obs;
           const followPrompt = `${pendingToolState.basePrompt}${call.raw}\nobs: ${obs}\na: `;
-          runGeneration(followPrompt);
+          runGeneration(followPrompt, null, Math.min(parseFloat(tempRange.value), 0.45));
           return;
         }
       }
 
-      let finalReply = reply;
+      let finalReply = cleanReply;
       if (pendingToolState && pendingToolState.ranTool && pendingToolState.call) {
-        if (replyUsesToolData(pendingToolState.call, pendingToolState.obs, reply)) {
-          finalReply = ensureSentenceEnd(capitalizeSentences(reply));
+        if (replyUsesToolData(pendingToolState.call, pendingToolState.obs, cleanReply)) {
+          finalReply = ensureSentenceEnd(capitalizeSentences(cleanReply));
         } else {
           finalReply = formatToolSentence(pendingToolState.call, pendingToolState.obs);
         }
       }
 
+      const userText = pendingToolState?.userText;
       pendingToolState = null;
+      if (userText) {
+        history.push({ role: "user", text: userText });
+      }
       history.push({ role: "bot", text: finalReply });
+      compactMemoryIfNeeded();
       const cps = elapsed > 0 ? (finalReply.length / (elapsed / 1000)).toFixed(0) : "0";
       appendMessage("bot", finalReply, `${elapsed.toFixed(1)} ms · ${cps} chars/s`);
       chatInput.focus();
@@ -1351,11 +1431,7 @@
 
     function buildPrompt(userText) {
       if (promptMode.value === "dialogue") {
-        const recent = history.slice(-4);
-        const lines = recent.map((m) => `${m.role === "user" ? "q" : "a"}: ${m.text}`);
-        lines.push(`q: ${userText}`);
-        lines.push("a: ");
-        return lines.join("\n");
+        return `${buildHistoryPrefix()}q: ${userText.trim().toLowerCase()}\na: `;
       }
       const trimmed = userText.trim();
       return /[.!?]$/.test(trimmed) ? `${trimmed} ` : `${trimmed} `;
@@ -1398,12 +1474,32 @@
       }
     }
 
+    async function executeAndSummarizeTool(userText, call) {
+      const pendingMsg =
+        call.name === "search" && call.arg
+          ? `Searching the internet for "${call.arg}"...`
+          : `Executing ${call.name}${call.arg ? `("${call.arg}")` : "()"}...`;
+      const toolWrap = appendMessage("tool", pendingMsg);
+      if (call.name === "search") toolWrap.classList.add("search");
+      const obs = await executeTool(call.name, call.arg);
+      toolWrap.querySelector(".msg-bubble").textContent = `${call.name}${call.arg ? `("${call.arg}")` : "()"} -> ${obs}`;
+      const prefix = buildHistoryPrefix();
+      const prompt = `${prefix}q: ${userText.trim().toLowerCase()}\na: ${call.raw}\nobs: ${obs}\na: `;
+      pendingToolState = {
+        basePrompt: prompt,
+        userText,
+        ranTool: true,
+        call,
+        obs,
+      };
+      runGeneration(prompt, null, Math.min(parseFloat(tempRange.value), 0.45));
+    }
+
     async function sendMessage() {
       if (!model || workerBusy) return;
       const text = chatInput.value.trim();
       if (!text) return;
 
-      history.push({ role: "user", text });
       appendMessage("user", text);
 
       chatInput.value = "";
@@ -1416,29 +1512,23 @@
           appendMessage("tool", "Commands: /search <query> | /calc <expr> | /time | or ask naturally for (search: ...) / (calc: ...) / (time).");
           return;
         }
-        const pendingMsg =
-          slash.name === "search" && slash.arg
-            ? `Searching the internet for "${slash.arg}"...`
-            : `Executing ${slash.name}${slash.arg ? `("${slash.arg}")` : "()"}...`;
-        const toolWrap = appendMessage("tool", pendingMsg);
-        if (slash.name === "search") toolWrap.classList.add("search");
-        const obs = await executeTool(slash.name, slash.arg);
-        toolWrap.querySelector(".msg-bubble").textContent = `${slash.name}${slash.arg ? `("${slash.arg}")` : "()"} -> ${obs}`;
         const callTag = slash.name === "time" ? "(time)" : `(${slash.name}: ${slash.arg})`;
-        const prompt = `q: ${text}\na: ${callTag}\nobs: ${obs}\na: `;
-        pendingToolState = {
-          basePrompt: prompt,
-          ranTool: true,
-          call: { name: slash.name, arg: slash.arg, raw: callTag },
-          obs,
-        };
-        runGeneration(prompt);
+        await executeAndSummarizeTool(text, { name: slash.name, arg: slash.arg, raw: callTag });
         return;
+      }
+
+      // Check deterministic tool intent before generation so numbers/queries aren't mutated
+      if (toolMode.value === "auto") {
+        const inferred = inferToolCall(text);
+        if (inferred) {
+          await executeAndSummarizeTool(text, inferred);
+          return;
+        }
       }
 
       const prompt = buildPrompt(text);
       pendingToolState = { basePrompt: prompt, userText: text, ranTool: false };
-      runGeneration(prompt);
+      runGeneration(prompt, null, Math.min(parseFloat(tempRange.value), 0.45));
     }
 
     async function loadFile(file) {
@@ -1515,6 +1605,7 @@
     sendBtn.addEventListener("click", sendMessage);
     clearBtn.addEventListener("click", () => {
       history = [];
+      memorySummary = "";
       messagesEl.innerHTML = "";
       if (emptyChatEl) {
         emptyChatEl.hidden = false;

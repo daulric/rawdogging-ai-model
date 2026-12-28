@@ -3,7 +3,9 @@ use std::path::Path;
 
 use rawdogging_ai_model::aggregation::get_data_set::get_data_set_txt;
 use rawdogging_ai_model::core::gpt::{import_gpt_weights, SerializedGptModel};
-use rawdogging_ai_model::tools::{answer_with_tool, run_chat_with_history, ToolCall};
+use rawdogging_ai_model::tools::{
+    answer_with_tool_with_history, run_chat_with_history, ConversationMemory, ToolCall,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weights_path = if Path::new("./out/gpt_chat_weights.json").exists() {
@@ -23,9 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.context,
         model.parameter_count()
     );
-    println!("Commands: /search <query> | /calc <expr> | /time | /clear | /quit");
+    println!("Commands: /search <query> | /calc <expr> | /time | /memory | /clear | /quit");
 
-    let mut history_turns: Vec<String> = Vec::new();
+    let mut memory = ConversationMemory::new(4);
     let max_history_tokens = model.context.saturating_sub(64);
     let stdin = io::stdin();
     loop {
@@ -43,10 +45,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if input == "/clear" {
-            history_turns.clear();
-            println!("Conversation history cleared.");
+            memory.clear();
+            println!("Conversation memory cleared.");
             continue;
         }
+        if input == "/memory" {
+            if memory.summary.is_empty() && memory.recent_turns.is_empty() {
+                println!("Memory is empty.");
+            } else {
+                if !memory.summary.is_empty() {
+                    println!("Summary: {}", memory.summary);
+                }
+                println!("Recent turns: {}", memory.recent_turns.len());
+            }
+            continue;
+        }
+
+        let history = memory.format_prompt_prefix();
 
         if let Some(q) = input.strip_prefix("/search ") {
             let call = ToolCall {
@@ -54,11 +69,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 arg: q.to_string(),
                 raw: format!("(search: {q})"),
             };
-            let res = answer_with_tool(&model, &vocab, &format!("search {q}"), call, 140, 0.7, 0.9)?;
+            let user_q = format!("search {q}");
+            let res = answer_with_tool_with_history(
+                &model,
+                &vocab,
+                &history,
+                &user_q,
+                call.clone(),
+                140,
+                0.7,
+                0.9,
+            )?;
             if let Some(obs) = res.observation {
                 println!("\x1b[90mTool[search: {q}]> {obs}\x1b[0m");
             }
             println!("GPT> {}", res.reply);
+            memory.push_tool_turn(&model, &vocab, &user_q, &call, &res.reply, max_history_tokens);
             continue;
         }
 
@@ -68,11 +94,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 arg: expr.to_string(),
                 raw: format!("(calc: {expr})"),
             };
-            let res = answer_with_tool(&model, &vocab, &format!("calculate {expr}"), call, 100, 0.7, 0.9)?;
+            let user_q = format!("calculate {expr}");
+            let res = answer_with_tool_with_history(
+                &model,
+                &vocab,
+                &history,
+                &user_q,
+                call.clone(),
+                100,
+                0.7,
+                0.9,
+            )?;
             if let Some(obs) = res.observation {
                 println!("Tool[calc]> {obs}");
             }
             println!("GPT> {}", res.reply);
+            memory.push_tool_turn(&model, &vocab, &user_q, &call, &res.reply, max_history_tokens);
             continue;
         }
 
@@ -82,20 +119,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 arg: String::new(),
                 raw: "(time)".to_string(),
             };
-            let res = answer_with_tool(&model, &vocab, "what time is it?", call, 100, 0.7, 0.9)?;
+            let user_q = "what time is it?";
+            let res = answer_with_tool_with_history(
+                &model,
+                &vocab,
+                &history,
+                user_q,
+                call.clone(),
+                100,
+                0.7,
+                0.9,
+            )?;
             if let Some(obs) = res.observation {
                 println!("Tool[time]> {obs}");
             }
             println!("GPT> {}", res.reply);
+            memory.push_tool_turn(&model, &vocab, user_q, &call, &res.reply, max_history_tokens);
             continue;
         }
 
-        let mut history = String::new();
-        for turn in &history_turns {
-            history.push_str(turn);
-        }
         let res = run_chat_with_history(&model, &vocab, &history, input, 140, 0.7, 0.9)?;
-        if let (Some(call), Some(obs)) = (res.tool_call, res.observation) {
+        if let (Some(ref call), Some(ref obs)) = (&res.tool_call, &res.observation) {
             let line = if call.arg.trim().is_empty() {
                 format!("Tool[{}]> {obs}", call.name)
             } else {
@@ -109,17 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("GPT> {}", res.reply);
 
-        history_turns.push(format!(
-            "q: {}\na: {}\n",
-            input.to_lowercase(),
-            res.reply.to_lowercase()
-        ));
-        while !history_turns.is_empty() {
-            let joined: String = history_turns.iter().cloned().collect();
-            if vocab.encode(&joined).len() <= max_history_tokens {
-                break;
-            }
-            history_turns.remove(0);
+        if let Some(ref call) = res.tool_call {
+            memory.push_tool_turn(&model, &vocab, input, call, &res.reply, max_history_tokens);
+        } else {
+            memory.push_turn(&model, &vocab, input, &res.reply, max_history_tokens);
         }
     }
 

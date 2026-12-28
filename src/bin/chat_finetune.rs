@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, save_to_file};
 use rawdogging_ai_model::core::gpt::{
     export_gpt_weights, import_gpt_weights, train_gpt_with_checkpoints, GptTrainConfig,
@@ -5,20 +7,42 @@ use rawdogging_ai_model::core::gpt::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let weights_raw = get_data_set_txt("./out/gpt_weights.json")?;
+    let base_weights = if Path::new("./out/gpt_chat_weights.json").exists() {
+        "./out/gpt_chat_weights.json"
+    } else {
+        "./out/gpt_weights.json"
+    };
+    println!("Loading base weights from {base_weights}...");
+    let weights_raw = get_data_set_txt(base_weights)?;
     let serialized: SerializedGptModel = serde_json::from_str(&weights_raw)?;
     let (mut model, vocab) = import_gpt_weights(&serialized)?;
 
     let chat_raw = get_data_set_txt("./data/text/chat_pairs.txt")?;
-    let normalized = chat_raw.replace("\r\n", "\n").to_lowercase();
+    let mut normalized = chat_raw.replace("\r\n", "\n").to_lowercase();
+
+    if Path::new("./data/text/chat_paraphrase_memory.txt").exists() {
+        let extra_raw = get_data_set_txt("./data/text/chat_paraphrase_memory.txt")?;
+        let extra_norm = extra_raw.replace("\r\n", "\n").to_lowercase();
+        let target_extra_bytes = (normalized.len() / 3).max(extra_norm.len());
+        let mut mixed = String::with_capacity(normalized.len() + target_extra_bytes + 64);
+        mixed.push_str(&normalized);
+        let mut added = 0;
+        while added < target_extra_bytes {
+            mixed.push('\n');
+            mixed.push_str(&extra_norm);
+            added += extra_norm.len() + 1;
+        }
+        normalized = mixed;
+    }
+
     let tokens = vocab.encode(&normalized);
 
     let train_cfg = GptTrainConfig {
-        epochs: 40,
+        epochs: 20,
         steps_per_epoch: 100,
         batch_size: 16,
-        lr_max: 3e-4,
-        lr_min: 3e-5,
+        lr_max: 1.5e-4,
+        lr_min: 1e-5,
         use_gpu: true,
         eval_every: 5,
         checkpoint_every: 10,
