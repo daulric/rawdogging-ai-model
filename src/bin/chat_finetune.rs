@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, save_to_file};
 use rawdogging_ai_model::core::gpt::{
     export_gpt_weights, import_gpt_weights, train_gpt_with_checkpoints, GptTrainConfig,
@@ -7,8 +5,9 @@ use rawdogging_ai_model::core::gpt::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let base_weights = if Path::new("./out/gpt_chat_weights.json").exists() {
-        "./out/gpt_chat_weights.json"
+    // Always fine-tune from the clean pretrained base so repeated runs don't compound drift.
+    let base_weights = if std::path::Path::new("./out/natural_language/gpt_weights.json").exists() {
+        "./out/natural_language/gpt_weights.json"
     } else {
         "./out/gpt_weights.json"
     };
@@ -20,28 +19,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chat_raw = get_data_set_txt("./data/text/chat_pairs.txt")?;
     let mut normalized = chat_raw.replace("\r\n", "\n").to_lowercase();
 
-    if Path::new("./data/text/chat_paraphrase_memory.txt").exists() {
+    // Gently interleave paraphrase/memory examples (~3% of tokens) across the middle
+    // so the trailing 50k validation split stays representative of general chat_pairs.
+    if std::path::Path::new("./data/text/chat_paraphrase_memory.txt").exists() {
         let extra_raw = get_data_set_txt("./data/text/chat_paraphrase_memory.txt")?;
         let extra_norm = extra_raw.replace("\r\n", "\n").to_lowercase();
-        let target_extra_bytes = (normalized.len() / 3).max(extra_norm.len());
-        let mut mixed = String::with_capacity(normalized.len() + target_extra_bytes + 64);
-        mixed.push_str(&normalized);
-        let mut added = 0;
-        while added < target_extra_bytes {
-            mixed.push('\n');
-            mixed.push_str(&extra_norm);
-            added += extra_norm.len() + 1;
+        let chunks: Vec<&str> = normalized.split("\nq: ").collect();
+        if chunks.len() > 20 {
+            let insert_every = (chunks.len() / 20).max(1);
+            let mut mixed = String::with_capacity(normalized.len() + extra_norm.len() * 20);
+            for (i, chunk) in chunks.iter().enumerate() {
+                if i > 0 {
+                    mixed.push_str("\nq: ");
+                }
+                mixed.push_str(chunk);
+                if i > 0 && i + 10 < chunks.len() && i % insert_every == 0 {
+                    mixed.push('\n');
+                    mixed.push_str(&extra_norm);
+                }
+            }
+            normalized = mixed;
         }
-        normalized = mixed;
     }
 
     let tokens = vocab.encode(&normalized);
 
     let train_cfg = GptTrainConfig {
-        epochs: 20,
-        steps_per_epoch: 100,
+        epochs: 10,
+        steps_per_epoch: 80,
         batch_size: 16,
-        lr_max: 1.5e-4,
+        lr_max: 6e-5,
         lr_min: 1e-5,
         use_gpu: true,
         eval_every: 5,
@@ -62,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let exported = export_gpt_weights(&model, &vocab);
     let weights_json = serde_json::to_string_pretty(&exported)?;
-    save_to_file("gpt_chat_weights", "json", &weights_json)?;
+    save_to_file("conversational/gpt_chat_weights", "json", &weights_json)?;
 
     println!("\nSample Q/A responses:");
     for q in [

@@ -357,7 +357,7 @@
     <header>
       <h1>GPT Local Chat</h1>
       <p class="subtitle">
-        Upload <code>out/gpt_weights.json</code> and chat with your from-scratch Rust Transformer locally in the browser.
+        Upload <code>out/conversational/gpt_chat_weights.json</code> and chat with your from-scratch Rust Transformer locally in the browser.
       </p>
     </header>
 
@@ -383,13 +383,14 @@
             <option value="auto">Tools: Auto (Search / Calc / Time)</option>
             <option value="off">Tools: Off</option>
           </select>
+          <button class="btn" id="exportBtn" disabled title="Export conversation as training/context text">Export</button>
           <button class="btn" id="clearBtn" disabled>Clear</button>
         </div>
       </div>
 
       <div class="messages" id="messages">
         <div class="empty-chat" id="emptyChat">
-          Upload <code>gpt_weights.json</code> or <code>gpt_chat_weights.json</code> above, then send a message or command like <code>/search mars</code>, <code>/calc 24 * 17</code>, or <code>/time</code>.
+          Upload <code>out/conversational/gpt_chat_weights.json</code> or <code>out/natural_language/gpt_weights.json</code> above, then send a message or command like <code>/search mars</code>, <code>/calc 24 * 17</code>, or <code>/time</code>.
         </div>
       </div>
 
@@ -431,6 +432,7 @@
     let worker = null;
     let workerBusy = false;
     let history = [];
+    let exportLog = [];
     let memorySummary = "";
     const MAX_RECENT_MESSAGES = 8; // 4 q/a turns in working buffer; older turns compact into memorySummary
     const MAX_MEMORY_CHARS = 240;
@@ -443,6 +445,7 @@
     const emptyChatEl = document.getElementById("emptyChat");
     const chatInput = document.getElementById("chatInput");
     const sendBtn = document.getElementById("sendBtn");
+    const exportBtn = document.getElementById("exportBtn");
     const clearBtn = document.getElementById("clearBtn");
     const promptMode = document.getElementById("promptMode");
     const toolMode = document.getElementById("toolMode");
@@ -1168,10 +1171,12 @@
         ) {
           return false;
         }
-        const obsWords = obsLower.split(/[^a-z0-9]+/i).filter((w) => w.length >= 4);
+        const obsWords = obsLower
+          .split(/[^a-z0-9]+/i)
+          .filter((w) => w.length >= 4 && /[a-z]/i.test(w));
         if (obsWords.length === 0) return rLower.includes(obsLower);
         const matched = obsWords.filter((w) => rLower.includes(w)).length;
-        return matched >= 1;
+        return matched >= Math.min(obsWords.length, 2);
       }
       return false;
     }
@@ -1402,7 +1407,11 @@
           }
           pendingToolState.call = call;
           pendingToolState.obs = obs;
-          const followPrompt = `${pendingToolState.basePrompt}${call.raw}\nobs: ${obs}\na: `;
+          const corePrompt = `q: ${pendingToolState.userText.trim().toLowerCase()}\na: ${call.raw}\nobs: ${obs}\na: `;
+          const followPrompt =
+            pendingToolState.basePrompt.length + obs.length < 700
+              ? `${pendingToolState.basePrompt}${call.raw}\nobs: ${obs}\na: `
+              : corePrompt;
           runGeneration(followPrompt, null, Math.min(parseFloat(tempRange.value), 0.45));
           return;
         }
@@ -1418,9 +1427,18 @@
       }
 
       const userText = pendingToolState?.userText;
+      const usedCall = pendingToolState?.ranTool ? pendingToolState.call : null;
+      const usedObs = pendingToolState?.ranTool ? pendingToolState.obs : null;
       pendingToolState = null;
       if (userText) {
         history.push({ role: "user", text: userText });
+        exportLog.push({
+          user: userText,
+          call: usedCall ? usedCall.raw : null,
+          obs: usedObs || null,
+          reply: finalReply,
+        });
+        exportBtn.disabled = false;
       }
       history.push({ role: "bot", text: finalReply });
       compactMemoryIfNeeded();
@@ -1449,6 +1467,7 @@
         chatInput.placeholder = "Type a message and press Enter...";
         sendBtn.disabled = false;
         clearBtn.disabled = false;
+        exportBtn.disabled = exportLog.length === 0;
         chatInput.focus();
         return;
       }
@@ -1483,8 +1502,9 @@
       if (call.name === "search") toolWrap.classList.add("search");
       const obs = await executeTool(call.name, call.arg);
       toolWrap.querySelector(".msg-bubble").textContent = `${call.name}${call.arg ? `("${call.arg}")` : "()"} -> ${obs}`;
+      const corePrompt = `q: ${userText.trim().toLowerCase()}\na: ${call.raw}\nobs: ${obs}\na: `;
       const prefix = buildHistoryPrefix();
-      const prompt = `${prefix}q: ${userText.trim().toLowerCase()}\na: ${call.raw}\nobs: ${obs}\na: `;
+      const prompt = prefix.length + corePrompt.length < 700 ? `${prefix}${corePrompt}` : corePrompt;
       pendingToolState = {
         basePrompt: prompt,
         userText,
@@ -1562,6 +1582,7 @@
         chatInput.placeholder = "Type a message and press Enter...";
         sendBtn.disabled = false;
         clearBtn.disabled = false;
+        exportBtn.disabled = exportLog.length === 0;
         chatInput.focus();
       } catch (err) {
         model = null;
@@ -1569,6 +1590,7 @@
         chatInput.disabled = true;
         sendBtn.disabled = true;
         clearBtn.disabled = true;
+        exportBtn.disabled = true;
         statusEl.className = "status error";
         statusEl.textContent = `Failed to load weights: ${err.message}`;
       }
@@ -1603,9 +1625,36 @@
     });
 
     sendBtn.addEventListener("click", sendMessage);
+    exportBtn.addEventListener("click", () => {
+      if (exportLog.length === 0) return;
+      const lines = [];
+      for (const entry of exportLog) {
+        lines.push(`q: ${entry.user.trim().toLowerCase()}`);
+        if (entry.call && entry.obs != null) {
+          lines.push(`a: ${entry.call.toLowerCase()}`);
+          lines.push(`obs: ${String(entry.obs).trim().toLowerCase()}`);
+        }
+        lines.push(`a: ${entry.reply.trim().toLowerCase()}`);
+      }
+      if (memorySummary.trim()) {
+        lines.push(`mem: ${memorySummary.trim()}`);
+      }
+      const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `chat_export_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    });
+
     clearBtn.addEventListener("click", () => {
       history = [];
+      exportLog = [];
       memorySummary = "";
+      exportBtn.disabled = true;
       messagesEl.innerHTML = "";
       if (emptyChatEl) {
         emptyChatEl.hidden = false;

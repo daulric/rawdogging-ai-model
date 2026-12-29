@@ -50,7 +50,7 @@ impl Default for CliArgs {
             n_heads: 8,
             n_layers: 4,
             d_ff: 512,
-            out_name: "gpt_weights".to_string(),
+            out_name: "natural_language/gpt_weights".to_string(),
         }
     }
 }
@@ -166,9 +166,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_args()?;
     let normalized = load_combined_corpus(&cli.data_paths)?;
 
-    let (mut model, vocab) = if cli.resume && Path::new("./out/gpt_weights.json").exists() {
-        println!("Resuming from ./out/gpt_weights.json...");
-        let weights_raw = get_data_set_txt("./out/gpt_weights.json")?;
+    let resume_path = if Path::new("./out/natural_language/gpt_weights.json").exists() {
+        Some("./out/natural_language/gpt_weights.json")
+    } else if Path::new("./out/gpt_weights.json").exists() {
+        Some("./out/gpt_weights.json")
+    } else {
+        None
+    };
+    let (mut model, vocab) = if cli.resume && resume_path.is_some() {
+        let p = resume_path.unwrap();
+        println!("Resuming from {p}...");
+        let weights_raw = get_data_set_txt(p)?;
         let serialized: SerializedGptModel = serde_json::from_str(&weights_raw)?;
         import_gpt_weights(&serialized)?
     } else {

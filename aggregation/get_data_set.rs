@@ -19,9 +19,12 @@ pub fn get_text_to_arr(content: &str) -> Vec<&str> {
 
 pub fn save_to_file(name: &str, ext: &str, content: &str) -> io::Result<()> {
     let dir = Path::new("out");
-    fs::create_dir_all(dir)?; // Ensures `out/` exists so `fs::write` won't fail
-
     let file_path = dir.join(format!("{}.{}", name, ext));
+
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
     fs::write(file_path, content)?;
     println!("File saved successfully!");
     return Ok(());

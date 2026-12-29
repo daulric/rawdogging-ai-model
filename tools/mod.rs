@@ -210,13 +210,13 @@ pub fn reply_uses_tool_data(call: &ToolCall, obs: &str, reply: &str) -> bool {
             }
             let obs_words: Vec<&str> = obs_lower
                 .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() >= 4)
+                .filter(|w| w.len() >= 4 && w.chars().any(|c| c.is_alphabetic()))
                 .collect();
             if obs_words.is_empty() {
                 return r_lower.contains(&obs_lower);
             }
             let matched = obs_words.iter().filter(|w| r_lower.contains(**w)).count();
-            matched >= 1
+            matched >= obs_words.len().min(2)
         }
         _ => false,
     }
@@ -227,6 +227,7 @@ pub fn reply_uses_tool_data(call: &ToolCall, obs: &str, reply: &str) -> bool {
 pub struct ConversationMemory {
     pub summary: String,
     pub recent_turns: Vec<String>,
+    pub all_turns: Vec<String>,
     pub max_recent_turns: usize,
 }
 
@@ -235,6 +236,7 @@ impl ConversationMemory {
         Self {
             summary: String::new(),
             recent_turns: Vec::new(),
+            all_turns: Vec::new(),
             max_recent_turns: max_recent_turns.max(1),
         }
     }
@@ -242,6 +244,7 @@ impl ConversationMemory {
     pub fn clear(&mut self) {
         self.summary.clear();
         self.recent_turns.clear();
+        self.all_turns.clear();
     }
 
     pub fn format_prompt_prefix(&self) -> String {
@@ -255,40 +258,58 @@ impl ConversationMemory {
         out
     }
 
-    pub fn push_turn(
-        &mut self,
-        model: &GptModel,
-        vocab: &Vocab,
-        user_message: &str,
-        reply: &str,
-        max_history_tokens: usize,
-    ) {
+    pub fn push_turn(&mut self, model: &GptModel, vocab: &Vocab, user_message: &str, reply: &str, max_history_tokens: usize) {
         let turn = format!(
             "q: {}\na: {}\n",
             user_message.trim().to_lowercase(),
             reply.trim().to_lowercase()
         );
+
+        self.all_turns.push(turn.clone());
         self.recent_turns.push(turn);
         self.compact_if_needed(model, vocab, max_history_tokens);
     }
 
-    pub fn push_tool_turn(
-        &mut self,
-        model: &GptModel,
-        vocab: &Vocab,
-        user_message: &str,
-        call: &ToolCall,
-        reply: &str,
-        max_history_tokens: usize,
-    ) {
-        let turn = format!(
+    pub fn push_tool_turn(&mut self, model: &GptModel, vocab: &Vocab, user_message: &str, call: &ToolCall, obs: &str, reply: &str, max_history_tokens: usize) {
+        let full_turn = format!(
+            "q: {}\na: {}\nobs: {}\na: {}\n",
+            user_message.trim().to_lowercase(),
+            call.raw.to_lowercase(),
+            obs.trim().to_lowercase(),
+            reply.trim().to_lowercase()
+        );
+
+        self.all_turns.push(full_turn);
+
+        let compact_turn = format!(
             "q: {} ({})\na: {}\n",
             user_message.trim().to_lowercase(),
             call.name,
             reply.trim().to_lowercase()
         );
-        self.recent_turns.push(turn);
-        self.compact_if_needed(model, vocab, max_history_tokens);
+        self.recent_turns.push(compact_turn);
+        return self.compact_if_needed(model, vocab, max_history_tokens);
+    }
+
+    pub fn export_training_text(&self) -> String {
+        let mut out = String::new();
+        for turn in &self.all_turns {
+            out.push_str(turn);
+        }
+        if !self.summary.trim().is_empty() {
+            out.push_str(&format!("mem: {}\n", self.summary.trim()));
+        }
+        return out
+    }
+
+    pub fn export_session_json(&self) -> String {
+        return serde_json::json!({
+            "memory_summary": self.summary,
+            "recent_turns": self.recent_turns,
+            "all_turns": self.all_turns,
+            "training_text": self.export_training_text(),
+        })
+        .to_string()
     }
 
     fn compact_if_needed(&mut self, model: &GptModel, vocab: &Vocab, max_history_tokens: usize) {
@@ -303,9 +324,7 @@ impl ConversationMemory {
         }
 
         // If a single turn + summary still exceeds the budget, trim the summary from the left.
-        while !self.summary.is_empty()
-            && vocab.encode(&self.format_prompt_prefix()).len() > max_history_tokens
-        {
+        while !self.summary.is_empty() && vocab.encode(&self.format_prompt_prefix()).len() > max_history_tokens {
             if let Some((_, rest)) = self.summary.split_once("; ") {
                 self.summary = rest.to_string();
             } else {
@@ -378,11 +397,20 @@ pub fn answer_with_tool(model: &GptModel, vocab: &Vocab, user_message: &str, cal
 
 pub fn answer_with_tool_with_history(model: &GptModel, vocab: &Vocab, history: &str,  user_message: &str, call: ToolCall, max_steps: usize, temperature: f64, top_p: f64) -> Result<ToolRunResult, &'static str> {
     let obs = execute_tool(&call.name, &call.arg);
-    let follow_prompt = format!(
-        "{history}q: {}\na: {}\nobs: {obs}\na: ",
+    let core_prompt = format!(
+        "q: {}\na: {}\nobs: {obs}\na: ",
         user_message.trim().to_lowercase(),
         call.raw
     );
+    // Keep q: and obs: intact inside model.context; only prepend history if it fits.
+    let core_tokens = vocab.encode(&core_prompt).len();
+    let follow_prompt = if !history.is_empty()
+        && core_tokens + vocab.encode(history).len() + 64 <= model.context
+    {
+        format!("{history}{core_prompt}")
+    } else {
+        core_prompt
+    };
     let obs_temp = temperature.min(0.45);
     let second_full = model.generate_top_p(vocab, &follow_prompt, max_steps, obs_temp, top_p, true)?;
     let model_reply = extract_reply(&second_full, &follow_prompt);
@@ -661,9 +689,12 @@ mod tests {
         assert!(!mem.summary.is_empty());
         let prefix = mem.format_prompt_prefix();
         assert!(prefix.starts_with("mem: "));
+        assert!(mem.export_training_text().contains("q: hi\na: hello there.\n"));
+        assert!(mem.export_session_json().contains("memory_summary"));
 
         mem.clear();
         assert!(mem.summary.is_empty());
         assert!(mem.recent_turns.is_empty());
+        assert!(mem.all_turns.is_empty());
     }
 }

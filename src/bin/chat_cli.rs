@@ -8,8 +8,12 @@ use rawdogging_ai_model::tools::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let weights_path = if Path::new("./out/gpt_chat_weights.json").exists() {
+    let weights_path = if Path::new("./out/conversational/gpt_chat_weights.json").exists() {
+        "./out/conversational/gpt_chat_weights.json"
+    } else if Path::new("./out/gpt_chat_weights.json").exists() {
         "./out/gpt_chat_weights.json"
+    } else if Path::new("./out/natural_language/gpt_weights.json").exists() {
+        "./out/natural_language/gpt_weights.json"
     } else {
         "./out/gpt_weights.json"
     };
@@ -25,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.context,
         model.parameter_count()
     );
-    println!("Commands: /search <query> | /calc <expr> | /time | /memory | /clear | /quit");
+    println!("Commands: /search <query> | /calc <expr> | /time | /memory | /export [name] | /clear | /quit");
 
     let mut memory = ConversationMemory::new(4);
     let max_history_tokens = model.context.saturating_sub(64);
@@ -61,6 +65,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
+        if input == "/export" || input.starts_with("/export ") {
+            if memory.all_turns.is_empty() {
+                println!("Nothing to export yet.");
+                continue;
+            }
+            let base = input
+                .strip_prefix("/export")
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(".txt")
+                .trim_end_matches(".json");
+            let stem = if base.is_empty() { "chat_export" } else { base };
+            let txt_path = format!("./out/conversational/{stem}.txt");
+            let json_path = format!("./out/conversational/{stem}.json");
+            std::fs::create_dir_all("./out/conversational")?;
+            std::fs::write(&txt_path, memory.export_training_text())?;
+            std::fs::write(&json_path, memory.export_session_json())?;
+            println!("Exported {} turns to {txt_path} and {json_path}.", memory.all_turns.len());
+            continue;
+        }
+
         let history = memory.format_prompt_prefix();
 
         if let Some(q) = input.strip_prefix("/search ") {
@@ -80,11 +105,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0.7,
                 0.9,
             )?;
-            if let Some(obs) = res.observation {
+            let obs_str = res.observation.as_deref().unwrap_or("");
+            if let Some(ref obs) = res.observation {
                 println!("\x1b[90mTool[search: {q}]> {obs}\x1b[0m");
             }
             println!("GPT> {}", res.reply);
-            memory.push_tool_turn(&model, &vocab, &user_q, &call, &res.reply, max_history_tokens);
+            memory.push_tool_turn(&model, &vocab, &user_q, &call, obs_str, &res.reply, max_history_tokens);
             continue;
         }
 
@@ -105,11 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0.7,
                 0.9,
             )?;
-            if let Some(obs) = res.observation {
+            let obs_str = res.observation.as_deref().unwrap_or("");
+            if let Some(ref obs) = res.observation {
                 println!("Tool[calc]> {obs}");
             }
             println!("GPT> {}", res.reply);
-            memory.push_tool_turn(&model, &vocab, &user_q, &call, &res.reply, max_history_tokens);
+            memory.push_tool_turn(&model, &vocab, &user_q, &call, obs_str, &res.reply, max_history_tokens);
             continue;
         }
 
@@ -130,11 +157,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0.7,
                 0.9,
             )?;
-            if let Some(obs) = res.observation {
+            let obs_str = res.observation.as_deref().unwrap_or("");
+            if let Some(ref obs) = res.observation {
                 println!("Tool[time]> {obs}");
             }
             println!("GPT> {}", res.reply);
-            memory.push_tool_turn(&model, &vocab, user_q, &call, &res.reply, max_history_tokens);
+            memory.push_tool_turn(&model, &vocab, user_q, &call, obs_str, &res.reply, max_history_tokens);
             continue;
         }
 
@@ -154,7 +182,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("GPT> {}", res.reply);
 
         if let Some(ref call) = res.tool_call {
-            memory.push_tool_turn(&model, &vocab, input, call, &res.reply, max_history_tokens);
+            let obs_str = res.observation.as_deref().unwrap_or("");
+            memory.push_tool_turn(&model, &vocab, input, call, obs_str, &res.reply, max_history_tokens);
         } else {
             memory.push_turn(&model, &vocab, input, &res.reply, max_history_tokens);
         }

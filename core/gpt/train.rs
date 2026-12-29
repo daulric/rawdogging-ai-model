@@ -90,11 +90,12 @@ fn compute_val_loss(model: &GptModel, val_tokens: &[usize], num_windows: usize) 
 
 fn save_checkpoint(model: &GptModel, vocab: &Vocab, epoch: usize) {
     let exported = export_gpt_weights(model, vocab);
+    
     if let Ok(json) = serde_json::to_string_pretty(&exported) {
-        if let Err(err) = save_to_file("gpt_weights", "json", &json) {
+        if let Err(err) = save_to_file("natural_language/gpt_weights", "json", &json) {
             eprintln!("Warning: checkpoint save failed at epoch {}: {}", epoch, err);
         } else {
-            println!("  [checkpoint saved at epoch {} -> out/gpt_weights.json]", epoch);
+            println!("  [checkpoint saved at epoch {} -> out/natural_language/gpt_weights.json]", epoch);
         }
     }
 }
