@@ -76,3 +76,7 @@ gelu takes that number and slightly adjusts it to make the negative values as cl
 
 
 nb: using gelu most likely reduced the number of inactivity in the neurons
+
+
+###### streaming
+we added the ability to stream data from the dataset into the model without overwhelming the ram. this process takes longer but it ensures that ram is being used efficiently
