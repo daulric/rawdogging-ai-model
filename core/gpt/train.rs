@@ -88,16 +88,19 @@ fn compute_val_loss(model: &GptModel, val_tokens: &[usize], num_windows: usize) 
     (seen > 0).then_some(sum / seen as f64)
 }
 
-fn save_checkpoint(model: &GptModel, vocab: &Vocab, epoch: usize) {
+fn save_checkpoint_as(model: &GptModel, vocab: &Vocab, epoch: usize, out_name: &str) {
     let exported = export_gpt_weights(model, vocab);
-    
     if let Ok(json) = serde_json::to_string_pretty(&exported) {
-        if let Err(err) = save_to_file("natural_language/gpt_weights", "json", &json) {
+        if let Err(err) = save_to_file(out_name, "json", &json) {
             eprintln!("Warning: checkpoint save failed at epoch {}: {}", epoch, err);
         } else {
-            println!("  [checkpoint saved at epoch {} -> out/natural_language/gpt_weights.json]", epoch);
+            println!("  [checkpoint saved at epoch {} -> out/{}.json]", epoch, out_name);
         }
     }
+}
+
+fn save_checkpoint(model: &GptModel, vocab: &Vocab, epoch: usize) {
+    return save_checkpoint_as(model, vocab, epoch, "natural_language/gpt_weights");
 }
 
 struct WindowBatchSampler {
@@ -395,6 +398,224 @@ pub fn train_gpt_with_checkpoints(model: &mut GptModel, tokens: &[usize], cfg: &
     }
 
     Ok(())
+}
+
+/// Trains `GptModel` using a bounded-RAM `StreamingTokenLoader` so large datasets are
+/// streamed chunk-by-chunk from disk and freed immediately after feeding.
+pub fn train_gpt_streaming(model: &mut GptModel, loader: &mut crate::core::gpt::stream::StreamingTokenLoader, vocab: &Vocab, val_tokens: Option<&[usize]>, cfg: &GptTrainConfig, ckpt_name: &str) -> Result<(), &'static str> {
+    if cfg.batch_size == 0 || cfg.grad_accum_steps == 0 || cfg.epochs == 0 || cfg.steps_per_epoch == 0 {
+        return Err("epochs, steps_per_epoch, batch_size, and grad_accum_steps must be non-zero");
+    }
+
+    let total_steps = cfg.epochs * cfg.steps_per_epoch;
+    let warmup_steps = (total_steps / 20).max(1);
+    let mut rng = rand::rng();
+    let mut global_step = 0usize;
+    let mut best_val_loss = f64::INFINITY;
+
+    if cfg.use_gpu {
+        if let Some(mut gpu) = crate::core::gpu::GpuGptTrainer::try_new(
+            model,
+            cfg.batch_size,
+            cfg.lr_max,
+            cfg.weight_decay,
+            cfg.max_grad_norm,
+        ) {
+            println!(
+                "Streaming training on GPU ({} val tokens) | {} epochs x {} AdamW steps x batch {} = {} tokens/epoch",
+                val_tokens.map_or(0, |v| v.len()),
+                cfg.epochs,
+                cfg.steps_per_epoch,
+                cfg.batch_size,
+                cfg.steps_per_epoch * cfg.batch_size * model.context
+            );
+            let mut batch_inputs = vec![0u32; cfg.batch_size * model.context];
+            let mut batch_labels = vec![0u32; cfg.batch_size * model.context];
+
+            for epoch in 0..cfg.epochs {
+                let mut epoch_loss = 0.0;
+                let mut lr = cfg.lr_max;
+
+                for step_idx in 0..cfg.steps_per_epoch {
+                    lr = cosine_lr(global_step, total_steps, warmup_steps, cfg.lr_max, cfg.lr_min);
+                    for b in 0..cfg.batch_size {
+                        let (inp, tgt) = loader.next_window(vocab, &mut rng)?;
+                        let off = b * model.context;
+                        for s in 0..model.context {
+                            batch_inputs[off + s] = inp[s] as u32;
+                            batch_labels[off + s] = tgt[s] as u32;
+                        }
+                    }
+                    let step_loss = gpu.train_step(&batch_inputs, &batch_labels, lr)?;
+                    epoch_loss += step_loss;
+                    global_step += 1;
+                    if (step_idx + 1) % 5 == 0 || step_idx + 1 == cfg.steps_per_epoch {
+                        print!(
+                            "\r  epoch {}/{} | step {}/{} | step_loss: {:.4} | streamed: {} tok",
+                            epoch + 1,
+                            cfg.epochs,
+                            step_idx + 1,
+                            cfg.steps_per_epoch,
+                            step_loss,
+                            loader.total_tokens_streamed
+                        );
+                        let _ = io::stdout().flush();
+                    }
+                }
+                print!("\r");
+                let _ = io::stdout().flush();
+
+                let epoch_num = epoch + 1;
+                let need_eval =  cfg.eval_every > 0 && (epoch_num % cfg.eval_every == 0 || epoch_num == cfg.epochs);
+                let need_ckpt = cfg.checkpoint_every > 0 && epoch_num % cfg.checkpoint_every == 0 && epoch_num < cfg.epochs;
+
+                if need_eval || need_ckpt {
+                    gpu.sync_weights_to_model(model);
+                }
+
+                let mut saved_this_epoch = false;
+
+                if need_eval {
+                    if let Some(vt) = val_tokens {
+                        if let Some(val_loss) = compute_val_loss(model, vt, 16) {
+                            let is_best = val_loss < best_val_loss;
+                            if is_best {
+                                best_val_loss = val_loss;
+                            }
+                            println!(
+                                "epoch {}/{} | lr: {:.5} | train_loss: {:.4} | val_loss: {:.4}{} | streamed: {} tok",
+                                epoch_num,
+                                cfg.epochs,
+                                lr,
+                                epoch_loss / cfg.steps_per_epoch as f64,
+                                val_loss,
+                                if is_best { " *" } else { "" },
+                                loader.total_tokens_streamed
+                            );
+                            if cfg.save_best_val && is_best {
+                                save_checkpoint_as(model, vocab, epoch_num, ckpt_name);
+                                saved_this_epoch = true;
+                            }
+                        }
+                    } else {
+                        println!(
+                            "epoch {}/{} | lr: {:.5} | loss: {:.4} | streamed: {} tok",
+                            epoch_num,
+                            cfg.epochs,
+                            lr,
+                            epoch_loss / cfg.steps_per_epoch as f64,
+                            loader.total_tokens_streamed
+                        );
+                    }
+                } else {
+                    println!(
+                        "epoch {}/{} | lr: {:.5} | loss: {:.4} | streamed: {} tok",
+                        epoch_num,
+                        cfg.epochs,
+                        lr,
+                        epoch_loss / cfg.steps_per_epoch as f64,
+                        loader.total_tokens_streamed
+                    );
+                }
+
+                if need_ckpt && !saved_this_epoch {
+                    save_checkpoint_as(model, vocab, epoch_num, ckpt_name);
+                }
+            }
+
+            gpu.sync_weights_to_model(model);
+            return Ok(());
+        } else {
+            println!("No suitable GPU found; falling back to CPU for streaming GPT training.");
+        }
+    }
+
+    let mut optimizer = GptOptimizer::new(model, cfg.lr_max, cfg.weight_decay);
+    let effective_batch = cfg.batch_size * cfg.grad_accum_steps;
+    
+    println!(
+        "Streaming training on CPU ({} val tokens) | {} epochs x {} AdamW steps x batch {} (accum {})",
+        val_tokens.map_or(0, |v| v.len()),
+        cfg.epochs,
+        cfg.steps_per_epoch,
+        cfg.batch_size,
+        cfg.grad_accum_steps
+    );
+
+    for epoch in 0..cfg.epochs {
+        let mut epoch_loss = 0.0;
+        let mut lr = cfg.lr_max;
+
+        for _ in 0..cfg.steps_per_epoch {
+            lr = cosine_lr(global_step, total_steps, warmup_steps, cfg.lr_max, cfg.lr_min);
+            optimizer.set_lr(lr);
+            model.zero_grad();
+
+            let mut step_loss = 0.0;
+            for _ in 0..cfg.grad_accum_steps {
+                for _ in 0..cfg.batch_size {
+                    let (inp, tgt) = loader.next_window(vocab, &mut rng)?;
+                    step_loss += model.accumulate_sequence_grad(inp, tgt)?;
+                }
+            }
+
+            model.scale_and_clip_grads(1.0 / effective_batch as f64, cfg.max_grad_norm);
+            optimizer.step(model)?;
+
+            epoch_loss += step_loss / effective_batch as f64;
+            global_step += 1;
+        }
+
+        let epoch_num = epoch + 1;
+        let need_eval = cfg.eval_every > 0 && (epoch_num % cfg.eval_every == 0 || epoch_num == cfg.epochs);
+        let mut saved_this_epoch = false;
+        
+        if need_eval {
+            if let Some(vt) = val_tokens {
+                if let Some(val_loss) = compute_val_loss(model, vt, 16) {
+                    let is_best = val_loss < best_val_loss;
+                    if is_best {
+                        best_val_loss = val_loss;
+                    }
+                    println!(
+                        "epoch {}/{} | lr: {:.5} | train_loss: {:.4} | val_loss: {:.4}{}",
+                        epoch_num,
+                        cfg.epochs,
+                        lr,
+                        epoch_loss / cfg.steps_per_epoch as f64,
+                        val_loss,
+                        if is_best { " *" } else { "" }
+                    );
+                    if cfg.save_best_val && is_best {
+                        save_checkpoint_as(model, vocab, epoch_num, ckpt_name);
+                        saved_this_epoch = true;
+                    }
+                }
+            } else {
+                println!(
+                    "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                    epoch_num,
+                    cfg.epochs,
+                    lr,
+                    epoch_loss / cfg.steps_per_epoch as f64
+                );
+            }
+        } else {
+            println!(
+                "epoch {}/{} | lr: {:.5} | loss: {:.4}",
+                epoch_num,
+                cfg.epochs,
+                lr,
+                epoch_loss / cfg.steps_per_epoch as f64
+            );
+        }
+
+        if cfg.checkpoint_every > 0 && epoch_num % cfg.checkpoint_every == 0 && epoch_num < cfg.epochs && !saved_this_epoch {
+            save_checkpoint_as(model, vocab, epoch_num, ckpt_name);
+        }
+    }
+
+    return Ok(())
 }
 
 #[cfg(test)]

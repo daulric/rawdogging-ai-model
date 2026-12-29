@@ -3,8 +3,8 @@ use std::path::Path;
 
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, save_to_file};
 use rawdogging_ai_model::core::gpt::{
-    export_gpt_weights, import_gpt_weights, train_gpt_with_checkpoints, GptConfig, GptModel,
-    GptTrainConfig, SerializedGptModel, Vocab,
+    export_gpt_weights, import_gpt_weights, sample_corpus_for_vocab, train_gpt_streaming,
+    GptConfig, GptModel, GptTrainConfig, SerializedGptModel, StreamingTokenLoader, Vocab,
 };
 
 struct CliArgs {
@@ -31,9 +31,9 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             data_paths: vec![
-                "./data/text/conversational_corpus.txt".to_string(),
-                "./data/text/gutenberg_sentences.txt".to_string(),
-                "./data/text/chat_pairs.txt".to_string(),
+                "./data/text/natural_language/gutenberg_sentences.txt".to_string(),
+                "./data/text/natural_language/english_1m_sentences.txt".to_string(),
+                "./data/text/natural_language/hf_tinystories.txt".to_string(),
             ],
             epochs: 100,
             steps_per_epoch: 40,
@@ -141,30 +141,8 @@ fn parse_args() -> Result<CliArgs, Box<dyn std::error::Error>> {
     Ok(cfg)
 }
 
-fn load_combined_corpus(paths: &[String]) -> Result<String, Box<dyn std::error::Error>> {
-    let mut combined = String::new();
-    for path in paths {
-        if !Path::new(path).exists() {
-            eprintln!("Skipping missing corpus file: {}", path);
-            continue;
-        }
-        let raw = get_data_set_txt(path)?;
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&raw);
-    }
-
-    if combined.is_empty() {
-        return Err("no valid corpus files found".into());
-    }
-
-    Ok(combined.replace("\r\n", "\n").to_lowercase())
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_args()?;
-    let normalized = load_combined_corpus(&cli.data_paths)?;
 
     let resume_path = if Path::new("./out/natural_language/gpt_weights.json").exists() {
         Some("./out/natural_language/gpt_weights.json")
@@ -173,6 +151,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+
+    // Sample up to 4 MB via BufReader for vocab + validation without loading entire datasets into RAM.
+    let vocab_sample = sample_corpus_for_vocab(&cli.data_paths, 4 * 1024 * 1024)?;
+
     let (mut model, vocab) = if cli.resume && resume_path.is_some() {
         let p = resume_path.unwrap();
         println!("Resuming from {p}...");
@@ -182,9 +164,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let vocab = if let Some(bpe_size) = cli.bpe_vocab {
             println!("Training BPE vocab (target={bpe_size})...");
-            Vocab::train_bpe(&normalized, bpe_size)
+            Vocab::train_bpe(&vocab_sample, bpe_size)
         } else {
-            Vocab::from_text(&normalized)
+            Vocab::from_text(&vocab_sample)
         };
         let model_cfg = GptConfig {
             vocab_size: vocab.len(),
@@ -198,7 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (GptModel::new(&model_cfg)?, vocab)
     };
 
-    let tokens = vocab.encode(&normalized);
+    let val_tokens = vocab.encode(&vocab_sample[..vocab_sample.len().min(256 * 1024)]);
+    drop(vocab_sample);
+
+    let mut loader = StreamingTokenLoader::new(cli.data_paths.clone(), 262_144, model.context, true)?;
 
     let train_cfg = GptTrainConfig {
         epochs: cli.epochs,
@@ -214,16 +199,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "GPT: {} layers, d_model={}, context={}, vocab={}, params={}, corpus_tokens={}",
+        "Streaming GPT: {} layers, d_model={}, context={}, vocab={}, params={}, chunk_tokens=262144",
         model.num_layers(),
         model.d_model,
         model.context,
         vocab.len(),
-        model.parameter_count(),
-        tokens.len()
+        model.parameter_count()
     );
 
-    train_gpt_with_checkpoints(&mut model, &tokens, &train_cfg, Some(&vocab))?;
+    train_gpt_streaming(
+        &mut model,
+        &mut loader,
+        &vocab,
+        Some(&val_tokens),
+        &train_cfg,
+        &cli.out_name,
+    )?;
 
     let exported = export_gpt_weights(&model, &vocab);
     let weights_json = serde_json::to_string_pretty(&exported)?;

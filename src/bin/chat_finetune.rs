@@ -1,7 +1,7 @@
 use rawdogging_ai_model::aggregation::get_data_set::{get_data_set_txt, save_to_file};
 use rawdogging_ai_model::core::gpt::{
-    export_gpt_weights, import_gpt_weights, train_gpt_with_checkpoints, GptTrainConfig,
-    SerializedGptModel,
+    export_gpt_weights, import_gpt_weights, sample_corpus_for_vocab, train_gpt_streaming,
+    GptTrainConfig, SerializedGptModel, StreamingTokenLoader,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,33 +16,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serialized: SerializedGptModel = serde_json::from_str(&weights_raw)?;
     let (mut model, vocab) = import_gpt_weights(&serialized)?;
 
-    let chat_raw = get_data_set_txt("./data/text/chat_pairs.txt")?;
-    let mut normalized = chat_raw.replace("\r\n", "\n").to_lowercase();
+    let stream_paths = vec![
+        "./data/text/conversational/chat_pairs.txt".to_string(),
+        "./data/text/conversational/hf_conversational.txt".to_string(),
+        "./data/text/conversational/chat_paraphrase_memory.txt".to_string(),
+    ];
 
-    // Gently interleave paraphrase/memory examples (~3% of tokens) across the middle
-    // so the trailing 50k validation split stays representative of general chat_pairs.
-    if std::path::Path::new("./data/text/chat_paraphrase_memory.txt").exists() {
-        let extra_raw = get_data_set_txt("./data/text/chat_paraphrase_memory.txt")?;
-        let extra_norm = extra_raw.replace("\r\n", "\n").to_lowercase();
-        let chunks: Vec<&str> = normalized.split("\nq: ").collect();
-        if chunks.len() > 20 {
-            let insert_every = (chunks.len() / 20).max(1);
-            let mut mixed = String::with_capacity(normalized.len() + extra_norm.len() * 20);
-            for (i, chunk) in chunks.iter().enumerate() {
-                if i > 0 {
-                    mixed.push_str("\nq: ");
-                }
-                mixed.push_str(chunk);
-                if i > 0 && i + 10 < chunks.len() && i % insert_every == 0 {
-                    mixed.push('\n');
-                    mixed.push_str(&extra_norm);
-                }
-            }
-            normalized = mixed;
-        }
-    }
+    // Bounded validation sample (256 KB) + bounded-RAM chunked streaming (262,144 tokens/chunk).
+    let val_text = sample_corpus_for_vocab(
+        &["./data/text/conversational/chat_pairs.txt".to_string()],
+        256 * 1024,
+    )?;
+    let val_tokens = vocab.encode(&val_text);
+    drop(val_text);
 
-    let tokens = vocab.encode(&normalized);
+    let mut loader = StreamingTokenLoader::new(stream_paths, 262_144, model.context, true)?;
 
     let train_cfg = GptTrainConfig {
         epochs: 10,
@@ -57,15 +45,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "Fine-tuning GPT ({} layers, d_model={}, ctx={}, params={}) on {} chat chars...",
+        "Streaming fine-tune GPT ({} layers, d_model={}, ctx={}, params={}, chunk_tokens=262144)...",
         model.num_layers(),
         model.d_model,
         model.context,
-        model.parameter_count(),
-        tokens.len()
+        model.parameter_count()
     );
 
-    train_gpt_with_checkpoints(&mut model, &tokens, &train_cfg, Some(&vocab))?;
+    train_gpt_streaming(
+        &mut model,
+        &mut loader,
+        &vocab,
+        Some(&val_tokens),
+        &train_cfg,
+        "conversational/gpt_chat_weights",
+    )?;
 
     let exported = export_gpt_weights(&model, &vocab);
     let weights_json = serde_json::to_string_pretty(&exported)?;

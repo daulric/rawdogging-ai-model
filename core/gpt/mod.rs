@@ -1,6 +1,7 @@
 pub mod export;
 pub mod model;
 pub mod optimizer;
+pub mod stream;
 pub mod train;
 pub mod vocab;
 
@@ -11,5 +12,6 @@ pub use export::{
 };
 pub use model::{sample, sample_top_k_top_p, sample_top_p, GptConfig, GptModel};
 pub use optimizer::GptOptimizer;
-pub use train::{cosine_lr, train_gpt, train_gpt_with_checkpoints, GptTrainConfig};
+pub use stream::{sample_corpus_for_vocab, StreamingTokenLoader};
+pub use train::{cosine_lr, train_gpt, train_gpt_streaming, train_gpt_with_checkpoints, GptTrainConfig};
 pub use vocab::Vocab;
