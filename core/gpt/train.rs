@@ -233,7 +233,7 @@ pub fn train_gpt_with_checkpoints(model: &mut GptModel, tokens: &[usize], cfg: &
                         let _ = io::stdout().flush();
                     }
                 }
-                print!("\r");
+                print!("\r\x1b[2K");
                 let _ = io::stdout().flush();
 
                 let epoch_num = epoch + 1;
@@ -462,7 +462,7 @@ pub fn train_gpt_streaming(model: &mut GptModel, loader: &mut crate::core::gpt::
                         let _ = io::stdout().flush();
                     }
                 }
-                print!("\r");
+                print!("\r\x1b[2K");
                 let _ = io::stdout().flush();
 
                 let epoch_num = epoch + 1;

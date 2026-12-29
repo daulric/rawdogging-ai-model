@@ -33,8 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut loader = StreamingTokenLoader::new(stream_paths, 262_144, model.context, true)?;
 
     let train_cfg = GptTrainConfig {
-        epochs: 10,
-        steps_per_epoch: 80,
+        epochs: 20,
+        steps_per_epoch: 120,
         batch_size: 16,
         lr_max: 6e-5,
         lr_min: 1e-5,
