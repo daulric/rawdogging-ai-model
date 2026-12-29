@@ -80,3 +80,9 @@ nb: using gelu most likely reduced the number of inactivity in the neurons
 
 ###### streaming
 we added the ability to stream data from the dataset into the model without overwhelming the ram. this process takes longer but it ensures that ram is being used efficiently
+
+###### during training
+using activity monitor on macos, we see that it takes 2hrs 30mins while the training is on 30/100 epoch. This is largely caused by large data, streaming, training steps. At the end, this will hopefully improve the natural language model and later on the conversational model
+
+##### next plan
+the next plan is to create a bank fraud detection model that detects suspicious transactions over 10k, look for patterns in transactions and money laundering detection. i ent getting my hopes high but we will be learning this after im satisfy with the natural language and conversational model.
