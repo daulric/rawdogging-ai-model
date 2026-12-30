@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+// linear layers is the same as dense layer but the difference is that this uses neurons
 use rand::Rng;
 
 use crate::core::activation::{relu, softmax};
@@ -6,18 +7,14 @@ use crate::core::activation::{classify_activation, ActivationKind, ActivationFn}
 use crate::core::matrix::Matrix;
 use crate::core::neuron::Neuron;
 
-pub struct Layer {
+pub struct Dense {
     pub(crate) neurons: Vec<Neuron>,
     pub(crate) activation_fn: ActivationFn,
     pub(crate) activation_kind: ActivationKind,
 }
 
-impl Layer {
-    pub fn new(
-        number_of_nuerons: usize,
-        input_size: usize,
-        activation_fn: Option<ActivationFn>,
-    ) -> Result<Self, &'static str> {
+impl Dense {
+    pub fn new(number_of_nuerons: usize, input_size: usize, activation_fn: Option<ActivationFn>) -> Result<Self, &'static str> {
         if number_of_nuerons == 0 || input_size == 0 {
             return Err("Number of neurons and input size must be greater than 0.");
         }
@@ -29,7 +26,7 @@ impl Layer {
             .map(|_| Neuron::new(input_size, Some(activate_fn)))
             .collect::<Result<Vec<Neuron>, _>>()?;
 
-        Ok(Self {
+        return Ok(Self {
             activation_fn: activate_fn,
             activation_kind,
             neurons,
@@ -130,3 +127,5 @@ impl Layer {
             .collect()
     }
 }
+
+pub use Dense as Layer;
